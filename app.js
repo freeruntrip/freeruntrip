@@ -1309,6 +1309,172 @@ const frtRecordsState = {
   failed: false
 };
 
+// STEP 6-5-31-1 운동 기록 전용 IndexedDB
+function frtRecordDB(owner, snapshot, createOnly = false) {
+  return new Promise((resolve, reject) => {
+    if (
+      typeof owner !== 'string' ||
+      !owner ||
+      owner === 'guest'
+    ) {
+      reject(new Error('로그인 계정을 확인해 주세요.'));
+      return;
+    }
+
+    const write = snapshot !== undefined;
+
+    const open = indexedDB.open(
+      'frtAccountRecordsDB',
+      1
+    );
+
+    let blocked = false;
+
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore('accounts');
+    };
+
+    open.onblocked = () => {
+      blocked = true;
+
+      reject(
+        new Error(
+          '다른 탭에서 기록 저장소를 사용 중이에요.'
+        )
+      );
+    };
+
+    open.onerror = () => reject(open.error);
+
+    open.onsuccess = () => {
+      const db = open.result;
+
+      if (blocked) {
+        db.close();
+        return;
+      }
+
+      try {
+        const tx = db.transaction(
+          'accounts',
+          write ? 'readwrite' : 'readonly'
+        );
+
+        const store = tx.objectStore('accounts');
+
+                // STEP 6-5-31-6-2 같은 트랜잭션에서 조회 후 변경
+        if (typeof snapshot === 'function') {
+          const read = store.get(owner);
+          let failure;
+
+          tx.oncomplete = () => resolve(true);
+
+          tx.onabort = () => reject(
+            failure ||
+            tx.error ||
+            new Error('기록 변경이 취소됐어요.')
+          );
+
+          read.onsuccess = () => {
+            try {
+              const cache = read.result;
+
+              if (
+                !Array.isArray(cache?.records) ||
+                !cache.pending ||
+                typeof cache.pending !== 'object' ||
+                Array.isArray(cache.pending)
+              ) {
+                throw new Error(
+                  '계정 기록을 확인하지 못했어요.'
+                );
+              }
+
+              if (snapshot(cache) !== undefined) {
+                throw new Error(
+                  '기록 변경 함수는 동기식이어야 해요.'
+                );
+              }
+
+              store.put(cache, owner);
+
+            } catch (error) {
+              failure = error;
+              tx.abort();
+            }
+          };
+
+          return;
+        }
+        const request = write
+          ? (
+              createOnly
+                ? store.add(snapshot, owner)
+                : store.put(snapshot, owner)
+            )
+          : store.get(owner);
+
+        tx.oncomplete = () => {
+          resolve(write ? true : request.result);
+        };
+
+        tx.onabort = () => {
+          reject(
+            tx.error ||
+            new Error('기록 저장소 처리 중단')
+          );
+        };
+
+      } catch (error) {
+        reject(error);
+
+      } finally {
+        db.close();
+      }
+    };
+  });
+}
+// STEP 6-5-31-2 기존 기록 IndexedDB 이전
+async function frtLoadAccountCache(owner) {
+  // 게스트는 기존 저장 방식 유지
+  if (owner === 'guest') {
+    return frtReadRecordsCache(owner);
+  }
+
+  let cache = await frtRecordDB(owner);
+
+  // IndexedDB에 계정 기록이 없는 경우 최초 복사
+  if (cache === undefined) {
+    const original = frtReadRecordsCache(owner);
+
+    try {
+      await frtRecordDB(owner, original, true);
+
+    } catch (error) {
+      // 다른 탭에서 먼저 복사했다면 기존 데이터 유지
+      if (error?.name !== 'ConstraintError') {
+        throw error;
+      }
+    }
+
+    // 저장된 기록을 다시 조회
+    cache = await frtRecordDB(owner);
+  }
+
+  // 기록 및 동기화 대기 목록 구조 확인
+  if (
+    !Array.isArray(cache?.records) ||
+    !cache.pending ||
+    typeof cache.pending !== 'object' ||
+    Array.isArray(cache.pending)
+  ) {
+    throw new Error(
+      '계정 기록 저장 형식을 확인하지 못했어요.'
+    );
+  }
+
+  return cache;
+}
 function frtRecordsKey(
   owner = frtRecordsState.owner
 ) {
@@ -1331,10 +1497,11 @@ function frtReadRecordsCache(
 
   const cache = JSON.parse(raw);
 
-  if (
-    !Array.isArray(cache.records) ||
+    if (
+    !Array.isArray(cache?.records) ||
     !cache.pending ||
-    typeof cache.pending !== 'object'
+    typeof cache.pending !== 'object' ||
+    Array.isArray(cache.pending)
   ) {
     throw new Error(
       '기록 저장 데이터를 읽지 못했습니다.'
@@ -1360,6 +1527,74 @@ function persistRunRecordsSafely(records) {
   return result;
 }
 
+// STEP 6-5-31-6-3 최신 기록에 변경 사항을 적용해 저장
+async function frtSaveRecordChange(owner, epoch, change) {
+  const isCurrent = () =>
+    frtRecordsState.ready &&
+    frtRecordsState.owner === owner &&
+    frtRecordsState.epoch === epoch;
+
+  try {
+    if (!isCurrent()) {
+      throw new Error('저장할 계정이 변경됐어요.');
+    }
+
+    const apply = records => {
+      const next = change(
+        JSON.parse(JSON.stringify(records))
+      );
+
+      if (!Array.isArray(next)) {
+        throw new Error(
+          '저장할 기록 목록이 올바르지 않아요.'
+        );
+      }
+
+      return next;
+    };
+
+    // 기존 저장 방식 및 게스트 계정 유지
+    if (!FRT_USE_RECORD_DB || owner === 'guest') {
+      return {
+        ...persistRunRecordsSafely(apply(runRecords)),
+        current: true
+      };
+    }
+
+    // IndexedDB의 최신 기록을 기준으로 변경
+    let saved;
+
+    await frtRecordDB(owner, cache => {
+      if (!isCurrent()) {
+        throw new Error('저장할 계정이 변경됐어요.');
+      }
+
+      saved = apply(cache.records);
+
+      frtApplyRecordChanges(cache, saved);
+    });
+
+    // 저장 완료 후 현재 계정인 경우에만 서버 동기화
+    const current = isCurrent();
+
+    if (current) {
+      frtScheduleRecordsSync();
+    }
+
+    return {
+      success: true,
+      current,
+      records: current ? saved : null,
+      compacted: false
+    };
+
+  } catch (error) {
+    return {
+      success: false,
+      error
+    };
+  }
+}
 function frtScheduleRecordsSync(delay = 400) {
   clearTimeout(frtRecordsState.timer);
 
@@ -1483,8 +1718,41 @@ async function frtSyncAccountRecords() {
     }
 
     syncStep = '기기 기록 읽기';
-    const snapshot =
-      frtReadRecordsCache(owner);
+        // STEP 6-5-31-7 동기화 저장소 선택
+    const snapshot = FRT_USE_RECORD_DB
+      ? await frtLoadAccountCache(owner)
+      : frtReadRecordsCache(owner);
+
+    if (!isCurrentAccount() || !state.ready) {
+      return;
+    }
+
+    // 최신 기록을 읽고 같은 트랜잭션에서 변경
+    const updateCache = async change => {
+      const apply = cache => {
+        if (!isCurrentAccount() || !state.ready) {
+          throw new Error(
+            '동기화 계정이 변경됐어요.'
+          );
+        }
+
+        change(cache);
+      };
+
+      if (FRT_USE_RECORD_DB) {
+        await frtRecordDB(owner, apply);
+
+      } else {
+        const cache = frtReadRecordsCache(owner);
+
+        apply(cache);
+
+        localStorage.setItem(
+          frtRecordsKey(owner),
+          JSON.stringify(cache)
+        );
+      }
+    };
 
     /*
       이 기기에서 변경한 기록부터 전송한다.
@@ -1574,23 +1842,19 @@ async function frtSyncAccountRecords() {
       if (!isCurrentAccount()) return;
 
       syncStep = '전송 결과 저장';
-      const latest =
-        frtReadRecordsCache(owner);
 
-      /*
-        전송 중 다시 수정된 기록의
-        새 대기 정보는 유지한다.
-      */
-      if (
-        latest.pending[id]?.token ===
-        change.token
-      ) {
-        delete latest.pending[id];
+      // STEP 6-5-31-7 전송 완료 기록 처리
+      await updateCache(cache => {
+        if (
+          cache.pending[id]?.token ===
+          change.token
+        ) {
+          delete cache.pending[id];
+        }
+      });
 
-        localStorage.setItem(
-          frtRecordsKey(owner),
-          JSON.stringify(latest)
-        );
+      if (!isCurrentAccount() || !state.ready) {
+        return;
       }
     }
 
@@ -1654,65 +1918,62 @@ async function frtSyncAccountRecords() {
       if (data.length < 100) break;
     }
 
+        // STEP 6-5-31-7 서버 기록 병합 및 저장
     syncStep = '기록 병합';
-    const latest =
-      frtReadRecordsCache(owner);
 
-    const merged = new Map(
-      remote.map(function (record) {
-        return [
-          String(record.id),
-          record
-        ];
-      })
-    );
+    let mergedRecords;
+    let hasPending;
 
-    /*
-      다운로드 중 이 기기에서 수정한
-      기록은 서버 응답으로 덮어쓰지 않는다.
-    */
-    for (
-      const [id, change] of
-      Object.entries(latest.pending)
-    ) {
-      if (change.action === 'delete') {
-        merged.delete(id);
-      } else {
-        const record =
-          latest.records.find(
-            function (item) {
-              return String(item.id) === id;
-            }
-          );
-
-        if (record) {
-          merged.set(id, record);
-        }
-      }
-    }
-
-    latest.records =
-      [...merged.values()].sort(
-        function (a, b) {
-          return (
-            Number(b.id) -
-            Number(a.id)
-          );
-        }
+    await updateCache(cache => {
+      const merged = new Map(
+        remote.map(item => [
+          String(item.id),
+          item
+        ])
       );
 
-    syncStep = '기록 저장';
-    localStorage.setItem(
-      frtRecordsKey(owner),
-      JSON.stringify(latest)
-    );
+      const local = new Map(
+        cache.records.map(item => [
+          String(item.id),
+          item
+        ])
+      );
 
-    runRecords = latest.records;
+      // 동기화 도중 변경된 기기 기록 보호
+      for (
+        const [id, change] of
+        Object.entries(cache.pending)
+      ) {
+        if (change.action === 'delete') {
+          merged.delete(id);
 
-    const hasPending =
-      Object.keys(
-        latest.pending
-      ).length > 0;
+        } else if (local.has(id)) {
+          merged.set(id, local.get(id));
+
+        } else {
+          throw new Error(
+            '전송 대기 기록을 찾지 못했어요.'
+          );
+        }
+      }
+
+      mergedRecords = [...merged.values()].sort(
+        (a, b) => Number(b.id) - Number(a.id)
+      );
+
+      cache.records = mergedRecords;
+
+      hasPending =
+        Object.keys(cache.pending).length > 0;
+
+      syncStep = '기록 저장';
+    });
+
+    if (!isCurrentAccount() || !state.ready) {
+      return;
+    }
+
+    runRecords = mergedRecords;
 
     frtSetRecordsStatus(
       hasPending
@@ -1804,13 +2065,86 @@ function frtRenderAccountRecords() {
   );
 }
 
-function frtSwitchRecordAccount(user, { navigate = true } = {}) {
+// STEP 6-5-31-4 계정 전환 중 늦게 도착한 조회 결과 무시
+async function frtLoadCurrentRecords(owner, epoch) {
+  const isCurrent = () =>
+    frtRecordsState.owner === owner &&
+    frtRecordsState.epoch === epoch;
+
+  if (!isCurrent()) return null;
+
+  try {
+    const cache = await frtLoadAccountCache(owner);
+
+    return isCurrent()
+      ? cache.records
+      : null;
+
+  } catch (error) {
+    if (!isCurrent()) return null;
+
+    throw error;
+  }
+}
+// STEP 6-5-31-5 IndexedDB 전환 스위치
+const FRT_USE_RECORD_DB = true;
+
+// STEP 6-5-31-8B-1 계정 기록 중복 조회 방지
+let frtRecordSwitchTask = null;
+let frtRecordAppInitialized = false;
+
+function frtSwitchRecordAccount(user, options = {}) {
   const owner = user?.id || 'guest';
+
+  if (frtRecordSwitchTask?.owner === owner) {
+    return frtRecordSwitchTask.promise;
+  }
+
+  const task = { owner };
+
+  frtRecordSwitchTask = task;
+
+  task.promise = frtSwitchRecordAccountOnce(
+    task,
+    options
+  ).finally(() => {
+    if (frtRecordSwitchTask === task) {
+      frtRecordSwitchTask = null;
+    }
+  });
+
+  return task.promise;
+}
+
+async function frtSwitchRecordAccountOnce(
+  task,
+  { navigate = true } = {}
+) {
+  const { owner } = task;
   const state = frtRecordsState;
 
-  if (state.owner === owner) {
+  if (state.owner === owner && state.ready) {
     return;
   }
+
+    // STEP 6-5-31-6-7B 계정 전환 전 RunTrip 저장 완료 대기
+  if (frtRunTripSaveTask) {
+    try {
+      const saved = await frtRunTripSaveTask;
+
+      if (!saved) return;
+
+    } catch (error) {
+      console.error(
+        '계정 전환 중 RunTrip 저장 오류',
+        error
+      );
+
+      return;
+    }
+  }
+
+  if (frtRecordSwitchTask !== task) return;
 
   const initial = state.owner === null;
 
@@ -1833,8 +2167,28 @@ function frtSwitchRecordAccount(user, { navigate = true } = {}) {
     ) {
       saveActiveRunTripState();
     } else {
-      saveRunRecord();
+      try {
+        const saved = await saveRunRecord();
+
+        if (!saved) {
+          throw new Error('저장 완료 확인 실패');
+        }
+
+      } catch (error) {
+        console.error(
+          '계정 전환 중 기록 저장 실패:',
+          error
+        );
+
+        alert(
+          '러닝 기록을 저장하지 못해 자동 새로고침을 중단했어요.'
+        );
+
+        return;
+      }
     }
+
+    if (frtRecordSwitchTask !== task) return;
 
     state.ready = false;
     runRecords = [];
@@ -1860,9 +2214,34 @@ function frtSwitchRecordAccount(user, { navigate = true } = {}) {
   activeRunTripPhotoIds = [];
   completedRunTripRecordId = null;
 
+    const epoch = state.epoch;
+
+  const isCurrent = () =>
+    state.owner === owner &&
+    state.epoch === epoch;
+
   try {
-    runRecords =
-      frtReadRecordsCache(owner).records;
+    if (FRT_USE_RECORD_DB && owner !== 'guest') {
+      frtSetRecordsStatus(
+        '기록을 불러오고 있어요.'
+      );
+
+      frtRenderAccountRecords();
+
+      const records = await frtLoadCurrentRecords(
+        owner,
+        epoch
+      );
+
+      if (!isCurrent() || records === null) {
+        return;
+      }
+
+      runRecords = records;
+
+    } else {
+      runRecords = frtReadRecordsCache(owner).records;
+    }
 
     state.ready = true;
 
@@ -1871,22 +2250,28 @@ function frtSwitchRecordAccount(user, { navigate = true } = {}) {
         ? '게스트 기록은 이 브라우저에만 저장돼요.'
         : '이 계정의 기기 저장 기록을 불러왔어요.'
     );
-  } catch (error) {
+    } catch (error) {
+    if (!isCurrent()) return;
+
     console.error(
       '계정 기록 읽기 실패:',
       error
     );
 
-    frtSetRecordsStatus(
+        frtSetRecordsStatus(
       '저장된 기록을 읽지 못했어요. 페이지를 새로고침해 주세요.',
       true
     );
+
+    return;
   }
 
   frtRenderAccountRecords();
 
-  if (initial) {
+  if (!frtRecordAppInitialized) {
+    frtRecordAppInitialized = true;
     initializeAppWithRunTripRecovery();
+
   } else if (navigate) {
     openAppPage('home');
   }
@@ -1900,9 +2285,20 @@ function frtWriteRecordsSnapshot(serialized) {
     );
   }
 
-  const records = JSON.parse(serialized);
+    const records = JSON.parse(serialized);
   const cache = frtReadRecordsCache();
 
+  frtApplyRecordChanges(cache, records);
+
+  // 기록과 서버 동기화 대기 정보를 함께 저장한다.
+  localStorage.setItem(
+    frtRecordsKey(),
+    JSON.stringify(cache)
+  );
+}
+
+// STEP 6-5-31-6-1 운동 기록 변경사항 공통 처리
+function frtApplyRecordChanges(cache, records) {
   const previous = new Map(
     cache.records.map(function (record) {
       return [String(record.id), record];
@@ -1940,13 +2336,7 @@ function frtWriteRecordsSnapshot(serialized) {
     }
   }
 
-  cache.records = records;
-
-  // 기록과 서버 동기화 대기 정보를 함께 저장한다.
-  localStorage.setItem(
-    frtRecordsKey(),
-    JSON.stringify(cache)
-  );
+    cache.records = records;
 }
 
 /*
@@ -4347,7 +4737,21 @@ function getSavedRunTripPlaceLatLng(
     longitude
   ];
 }
+// STEP 6-5-31-6-4B 일반 러닝 중복 저장 방지
+let frtRunSaveTask = null;
+
 function saveRunRecord() {
+  if (frtRunSaveTask) return frtRunSaveTask;
+
+  frtRunSaveTask = frtSaveRunningOnce().finally(() => {
+    frtRunSaveTask = null;
+  });
+
+  return frtRunSaveTask;
+}
+
+async function frtSaveRunningOnce() {
+  const { owner, epoch } = frtRecordsState;
   const runEndTime = new Date();
 
   addGpsDiagnostic(runningGpsDiagnosticLog, {
@@ -4434,27 +4838,31 @@ routeSegments: routeSegments
     runningGpsDiagnosticLog
   );
 
-  const nextRunRecords = [
-  record,
-  ...runRecords
-];
-
-const persistResult =
-  persistRunRecordsSafely(
-    nextRunRecords
+    // STEP 6-5-31-6-4B 일반 러닝 기록 저장
+  const persistResult = await frtSaveRecordChange(
+    owner,
+    epoch,
+    records => [record, ...records]
   );
 
-if (!persistResult.success) {
-  console.error(
-    '일반 러닝 기록 저장 실패:',
-    persistResult.error
-  );
+  if (!persistResult.success) {
+    console.error(
+      '일반 러닝 기록 저장 실패:',
+      persistResult.error
+    );
 
-  return null;
-}
+    return null;
+  }
 
-runRecords =
-  persistResult.records;
+  if (
+    !persistResult.current ||
+    frtRecordsState.owner !== owner ||
+    frtRecordsState.epoch !== epoch
+  ) {
+    return null;
+  }
+
+  runRecords = persistResult.records;
 
 if (persistResult.compacted) {
   console.warn(
@@ -7059,7 +7467,7 @@ backFromPaceMoodBtn.addEventListener(
     startBtn.click();
   }
 );
-saveRunWithMoodBtn.addEventListener('click', function () {
+saveRunWithMoodBtn.addEventListener('click', async function () {
   if (
     paceMoodModal.classList.contains('hidden') ||
     saveRunWithMoodBtn.disabled
@@ -7096,17 +7504,26 @@ saveRunWithMoodBtn.addEventListener('click', function () {
 }
   }
 
+    // STEP 6-5-31-6-7A RunTrip 저장 완료 대기
   if (pendingRunTripMoodContext) {
     const completionContext =
       pendingRunTripMoodContext;
 
+    const wasDisabled = backFromPaceMoodBtn.disabled;
+    const epoch = frtRecordsState.epoch;
+
     saveRunWithMoodBtn.disabled = true;
+    backFromPaceMoodBtn.disabled = true;
 
     try {
       const savedRecord =
-        completeRunTrip(completionContext);
+        await completeRunTrip(completionContext);
 
-      if (!savedRecord) {
+      if (
+        !savedRecord ||
+        frtRecordsState.epoch !== epoch ||
+        pendingRunTripMoodContext !== completionContext
+      ) {
         return;
       }
 
@@ -7120,13 +7537,33 @@ saveRunWithMoodBtn.addEventListener('click', function () {
       }
     } finally {
       saveRunWithMoodBtn.disabled = false;
+      backFromPaceMoodBtn.disabled = wasDisabled;
     }
 
     return;
   }
 
-const savedRunRecord =
-  saveRunRecord();
+  // STEP 6-5-31-6-4A 일반 러닝 저장 완료 대기
+  let savedRunRecord;
+
+  saveRunWithMoodBtn.disabled = true;
+
+  const wasDisabled = backFromPaceMoodBtn.disabled;
+  backFromPaceMoodBtn.disabled = true;
+
+  try {
+    savedRunRecord = await saveRunRecord();
+
+  } catch (error) {
+    console.error(
+      '일반 러닝 기록 저장 오류',
+      error
+    );
+
+  } finally {
+    saveRunWithMoodBtn.disabled = false;
+    backFromPaceMoodBtn.disabled = wasDisabled;
+  }
 
 if (!savedRunRecord) {
   alert(
@@ -7244,6 +7681,7 @@ if (detailTakePhotoBtn && detailCameraInput) {
         return;
       }
 
+      pendingRunTripPhotoContext = null;
       detailCameraInput.value = '';
       detailCameraInput.click();
     }
@@ -7279,9 +7717,21 @@ const isPhotoOwnerCurrent =
     );
   };
 
+// STEP 6-5-31-6-5 촬영 대상 기록 고정
+const arrivalId = completedRunTripRecordId;
+const photoContext = pendingRunTripPhotoContext;
+const detailId = selectedDetailRecord?.id;
+
 try {
   const dataUrl =
     await compressRunPhoto(capturedFile);
+
+  if (
+    photoContext !== pendingRunTripPhotoContext ||
+    arrivalId !== completedRunTripRecordId
+  ) {
+    return;
+  }
 
   if (!isPhotoOwnerCurrent()) {
     return;
@@ -7336,13 +7786,12 @@ try {
             context
           );
 
-          pendingRunTripPhotoContext = null;
           return;
         }
 
         if (
           pendingRunTripPhotoContext &&
-          completedRunTripRecordId !== null
+          arrivalId !== null
         ) {
           const context = {
             ...pendingRunTripPhotoContext,
@@ -7356,7 +7805,7 @@ try {
 
           await saveRunTripPhotoToDatabase({
             id: photoId,
-            recordId: Number(completedRunTripRecordId),
+            recordId: Number(arrivalId),
             sessionId: context.sessionId,
             activityType: 'runtrip',
             source: context.source,
@@ -7377,31 +7826,43 @@ try {
             return;
           }
 
-          const completedRecord =
-            runRecords.find(function (item) {
-              return (
-                Number(item.id) ===
-                Number(completedRunTripRecordId)
+                    // STEP 6-5-31-6-5 RunTrip 도착지 사진 연결
+          const result = await frtSaveRecordChange(
+            photoOwner,
+            photoEpoch,
+            records => {
+              const target = records.find(
+                item => String(item.id) === String(arrivalId)
               );
-            });
 
-          if (completedRecord) {
-            completedRecord.photoIds =
-              Array.isArray(completedRecord.photoIds)
-                ? completedRecord.photoIds.slice()
+              if (!target) {
+                throw new Error('도착 기록을 찾지 못했어요.');
+              }
+
+              const ids = Array.isArray(target.photoIds)
+                ? target.photoIds
                 : [];
 
-            completedRecord.photoIds.push(photoId);
+              if (!ids.includes(photoId)) {
+                target.photoIds = [...ids, photoId];
+              }
 
-            const persistResult =
-              persistRunRecordsSafely(runRecords);
-
-            if (persistResult.success) {
-              runRecords = persistResult.records;
-              renderRunRecords();
-              renderRecordProfileFeed();
+              return records;
             }
+          );
+
+          if (!isPhotoOwnerCurrent()) return;
+
+          if (!result.success) {
+            throw result.error ||
+              new Error('도착 사진 연결 실패');
           }
+
+          if (!result.current) return;
+
+          runRecords = result.records;
+          renderRunRecords();
+          renderRecordProfileFeed();
 
           console.log(
             'RunTrip 도착지 사진 기록 저장 완료:',
@@ -7409,11 +7870,14 @@ try {
             context
           );
 
-          pendingRunTripPhotoContext = null;
           return;
         }
 
-        if (!selectedDetailRecord) {
+        if (
+          photoContext ||
+          detailId == null ||
+          selectedDetailRecord?.id !== detailId
+        ) {
           return;
         }
 
@@ -7445,28 +7909,52 @@ try {
          return;
         }
 
-        const sourceRecord = runRecords.find(function (item) {
-          return Number(item.id) === Number(selectedDetailRecord.id);
-        });
+                // STEP 6-5-31-6-6 기존 기록 사진 연결
+        const result = await frtSaveRecordChange(
+          photoOwner,
+          photoEpoch,
+          records => {
+            const target = records.find(
+              item => String(item.id) === String(detailId)
+            );
 
-        if (sourceRecord) {
-          sourceRecord.photoIds = Array.isArray(sourceRecord.photoIds)
-            ? sourceRecord.photoIds.slice()
-            : [];
+            if (!target) {
+              throw new Error('사진을 연결할 기록이 없어요.');
+            }
 
-          sourceRecord.photoIds.push(photoId);
+            const ids = Array.isArray(target.photoIds)
+              ? target.photoIds
+              : [];
 
-          const persistResult =
-            persistRunRecordsSafely(runRecords);
+            if (!ids.includes(photoId)) {
+              target.photoIds = [...ids, photoId];
+            }
 
-          if (persistResult.success) {
-            runRecords = persistResult.records;
-            selectedDetailRecord.photoIds =
-              sourceRecord.photoIds.slice();
-
-            renderRunTripMomentPhotos(selectedDetailRecord);
-            renderRunRecords();
+            return records;
           }
+        );
+
+        if (!isPhotoOwnerCurrent()) return;
+
+        if (!result.success) {
+          throw result.error ||
+            new Error('사진 연결 실패');
+        }
+
+        if (!result.current) return;
+
+        runRecords = result.records;
+        renderRunRecords();
+
+        if (selectedDetailRecord?.id === detailId) {
+          const saved = runRecords.find(
+            item => String(item.id) === String(detailId)
+          );
+
+          selectedDetailRecord.photoIds =
+            saved.photoIds.slice();
+
+          renderRunTripMomentPhotos(selectedDetailRecord);
         }
       } catch (error) {
         console.error('사진 기록 저장 실패:', error);
@@ -7476,7 +7964,11 @@ try {
         );
       } finally {
         isPhotoProcessing = false;
-        pendingRunTripPhotoContext = null;
+
+        if (pendingRunTripPhotoContext === photoContext) {
+          pendingRunTripPhotoContext = null;
+        }
+
         detailCameraInput.value = '';
       }
     }
@@ -19217,7 +19709,8 @@ async function startRunTripFollowing() {
 
   saveActiveRunTripState();
 }
-function saveRunTripRecord(options = {}) {
+async function saveRunTripRecord(options = {}) {
+  const { owner, epoch } = frtRecordsState;
   if (!runTripStartTime) {
     return null;
   }
@@ -19455,31 +19948,48 @@ record.gpsDiagnosticSummary = {
     ).length
 };
 
-  const nextRunRecords = [
-    record,
-    ...runRecords
-  ];
+    // STEP 6-5-31-6-7C RunTrip 기록 저장
+  const result = await frtSaveRecordChange(
+    owner,
+    epoch,
+    records => [record, ...records]
+  );
 
-  const persistResult =
-    persistRunRecordsSafely(
-      nextRunRecords
+  if (!result.success) {
+    console.error(
+      'RunTrip 기록 저장 실패',
+      result.error
     );
 
-  if (!persistResult.success) {
     return null;
   }
 
-  runRecords = persistResult.records;
+  if (
+    !result.current ||
+    owner !== frtRecordsState.owner ||
+    epoch !== frtRecordsState.epoch
+  ) {
+    return null;
+  }
 
-  if (persistResult.compacted) {
-  console.warn(
-    '저장 공간 확보를 위해 기존 기록의 진단 로그 또는 중복 경로 데이터를 정리했습니다.'
-  );
-}
+  runRecords = result.records;
 
-  renderRunRecords();
-  renderRecordProfileFeed();
-  renderMonthlyReport();
+  if (result.compacted) {
+    console.warn(
+      '저장 공간 확보를 위해 기존 기록 데이터를 정리했어요.'
+    );
+  }
+
+  try {
+    renderRunRecords();
+    renderRecordProfileFeed();
+    renderMonthlyReport();
+  } catch (error) {
+    console.error(
+      'RunTrip 저장 후 화면 갱신 실패',
+      error
+    );
+  }
 
   if (record.photoIds.length > 0) {
     updateRunTripPhotoRecordIds(
@@ -19802,9 +20312,21 @@ function restorePendingRunTripMood(savedMood) {
   isRunTripPaused = true;
   showActivityPaceMoodModal();
 }
-function completeRunTrip(
-  options = {}
-) {
+// STEP 6-5-31-6-7B RunTrip 중복 저장 방지
+let frtRunTripSaveTask = null;
+
+function completeRunTrip(options = {}) {
+  if (frtRunTripSaveTask) return frtRunTripSaveTask;
+
+  frtRunTripSaveTask = frtCompleteRunTripOnce(options)
+    .finally(() => {
+      frtRunTripSaveTask = null;
+    });
+
+  return frtRunTripSaveTask;
+}
+
+async function frtCompleteRunTripOnce(options = {}) {
   if (
     isRunTripCompletionInProgress ||
     !isRunTripFollowing ||
@@ -19816,68 +20338,71 @@ function completeRunTrip(
   isRunTripCompletionInProgress = true;
   runTripRouteVoiceController.suspend('ending');
 
-  /*
-    Safari localStorage 용량 안정화:
-    진행 중 RunTrip 복구 데이터에는 예정 경로/내비게이션/실제 경로가
-    포함되어 있어 장거리 RunTrip 종료 시 새 기록과 동시에 저장되면
-    동일한 대용량 경로 데이터가 잠깐 중복될 수 있다.
+    // STEP 6-5-31-6-7C RunTrip 복구 데이터 보호
+  const { owner, epoch } = frtRecordsState;
+  const key = frtActiveRunTripStateKey();
 
-    종료 직전 복구 데이터를 문자열로 보관한 뒤 localStorage에서 잠시
-    제거하고 기록 저장을 시도한다. 저장에 실패하면 복구 데이터를
-    원상 복원해 사용자의 진행 기록을 잃지 않도록 한다.
-  */
-  let activeRunTripRecoveryBackup = null;
+  let backup = null;
+  let savedRecord = null;
 
-  try {
-    activeRunTripRecoveryBackup =
-      localStorage.getItem(
-        frtActiveRunTripStateKey()
-      );
+  if (!FRT_USE_RECORD_DB || owner === 'guest') {
+    try {
+      backup = localStorage.getItem(key);
 
-    if (
-      activeRunTripRecoveryBackup !== null
-    ) {
-      localStorage.removeItem(
-        frtActiveRunTripStateKey()
+      if (backup !== null) {
+        localStorage.removeItem(key);
+      }
+    } catch (error) {
+      console.warn(
+        '복구 데이터 임시 정리 실패',
+        error
       );
     }
-  } catch (error) {
-    console.warn(
-      'RunTrip 종료 전 복구 데이터 임시 정리 실패:',
-      error
-    );
   }
 
-  const savedRecord =
-    saveRunTripRecord(options);
+  try {
+    savedRecord = await saveRunTripRecord(options);
+  } catch (error) {
+    console.error('RunTrip 저장 오류', error);
+  }
 
-  if (!savedRecord) {
-    if (
-      activeRunTripRecoveryBackup !== null
-    ) {
+  const current =
+    owner === frtRecordsState.owner &&
+    epoch === frtRecordsState.epoch;
+
+  if (!savedRecord || !current) {
+    isRunTripCompletionInProgress = false;
+
+    if (!savedRecord && backup !== null) {
       try {
-        localStorage.setItem(
-           frtActiveRunTripStateKey(),
-          activeRunTripRecoveryBackup
-        );
-      } catch (restoreError) {
+        if (localStorage.getItem(key) === null) {
+          localStorage.setItem(key, backup);
+        }
+      } catch (error) {
         console.error(
-          'RunTrip 저장 실패 후 복구 데이터 복원 실패:',
-          restoreError
+          '복구 데이터 복원 실패',
+          error
         );
       }
     }
 
-    isRunTripCompletionInProgress = false;
-
-    alert(
-      'RUNTRIP 기록을 저장하지 못했어요. 기록은 그대로 유지하고 있으니 다시 저장해 주세요.'
-    );
+    if (current) {
+      alert(
+        'RunTrip 기록을 저장하지 못했어요. 다시 저장해 주세요.'
+      );
+    }
 
     return null;
   }
 
-  clearActiveRunTripState();
+  try {
+    clearActiveRunTripState();
+  } catch (error) {
+    console.warn(
+      '저장 후 복구 데이터 정리 실패',
+      error
+    );
+  }
 
   if (options.arrived === true) {
     freezeRunTripAtArrival(
@@ -25424,7 +25949,16 @@ openAppPage('home');
     const request = ++revision;
     const nextUser = session?.user || null;
 
-    frtSwitchRecordAccount(nextUser);
+        // STEP 6-5-31-8B-2 계정 기록 전환 완료 대기
+    await frtSwitchRecordAccount(nextUser);
+
+    if (
+      request !== revision ||
+      frtRecordsState.owner !==
+        (nextUser?.id || 'guest')
+    ) {
+      return null;
+    }
 
     if (user?.id !== nextUser?.id) {
       username = null;
@@ -25433,6 +25967,20 @@ openAppPage('home');
 
     user = nextUser;
     renderIdentity();
+
+        // STEP 6-5-31-9 계정 기록 로딩 실패 보호
+    if (user && !frtRecordsState.ready) {
+      retryAction = () => window.location.reload();
+
+      showView(
+        'error',
+        '기록을 불러오지 못했어요',
+        '다시 시도하면 페이지를 새로고침해요.',
+        true
+      );
+
+      return null;
+    }
 
     if (!user) {
       username = null;
@@ -25567,7 +26115,25 @@ openAppPage('home');
 
       const session = data.session;
 
-      frtSwitchRecordAccount(session?.user);
+            // STEP 6-5-31-8B-2 최초 계정 기록 로딩 대기
+      await frtSwitchRecordAccount(session?.user);
+
+      if (
+        !frtRecordsState.ready ||
+        frtRecordsState.owner !==
+          (session?.user?.id || 'guest')
+      ) {
+        retryAction = bootstrap;
+
+        showView(
+          'error',
+          '기록을 불러오지 못했어요',
+          '다시 시도해 주세요.',
+          true
+        );
+
+        return;
+      }
 
       const authReturn = window.freeRunTripAuthReturn;
             if (
@@ -26589,7 +27155,10 @@ openAppPage('home');
       // 게스트 기록으로 전환하되 자동 홈 이동은 생략한다.
       // 뒤이어 발생하는 로그아웃 이벤트에서는 같은 계정이므로
       // 기록 전환과 홈 이동이 다시 실행되지 않는다.
-      frtSwitchRecordAccount(null, { navigate: false });
+      await frtSwitchRecordAccount(
+        null,
+        { navigate: false }
+      );
 
       // 로그아웃 이벤트가 로그인 화면으로 바꾸지 않도록
       // 완료 화면 상태를 먼저 설정한다.
@@ -26660,20 +27229,37 @@ openAppPage('home');
   if (client) {
     client.auth.onAuthStateChange((event, session) => {
       // SDK 인증 처리가 끝난 뒤 DB에 접근한다.
-      setTimeout(() => {
-        if (!initialized || event === 'INITIAL_SESSION') return;
+            // STEP 6-5-31-8B-2 인증 상태 변경 처리
+      setTimeout(async () => {
+        if (!initialized || event === 'INITIAL_SESSION') {
+          return;
+        }
 
-        frtSwitchRecordAccount(session?.user);
+        try {
+          if (event === 'SIGNED_OUT') {
+            clearGoogleDeleteState();
 
-       if (event === 'SIGNED_OUT') {
-          clearGoogleDeleteState();
-          void syncSession(null);
-        } else if (
-          !busy &&
-          (event === 'SIGNED_IN' || event === 'USER_UPDATED') &&
-          session?.user.id !== user?.id
-        ) {
-          void syncSession(session);
+            await syncSession(null);
+
+          } else if (
+            !busy &&
+            (event === 'SIGNED_IN' ||
+              event === 'USER_UPDATED') &&
+            session?.user?.id !== user?.id
+          ) {
+            await syncSession(session);
+
+          } else {
+            await frtSwitchRecordAccount(
+              session?.user
+            );
+          }
+
+        } catch (error) {
+          console.error(
+            '인증 상태 변경 처리 실패',
+            error
+          );
         }
       }, 0);
     });
@@ -26710,6 +27296,14 @@ document.addEventListener(
 window.addEventListener(
   'storage',
   function (event) {
+    // STEP 6-5-31-8A 이전 저장 데이터 덮어쓰기 방지
+    if (
+      FRT_USE_RECORD_DB &&
+      frtRecordsState.owner !== 'guest'
+    ) {
+      return;
+    }
+
     if (
       frtRecordsState.ready &&
       event.key === frtRecordsKey()
@@ -27054,44 +27648,45 @@ async function frtSaveRunningPhoto(event) {
       return;
     }
 
-    const recordStillExists = runRecords.some(
-      function (item) {
-        return String(item.id) === target.id;
+        // STEP 6-5-31-6-8 일반 러닝 사진 연결
+    const result = await frtSaveRecordChange(
+      target.owner,
+      target.epoch,
+      records => {
+        const item = records.find(
+          row => String(row.id) === target.id
+        );
+
+        if (!item) {
+          throw new Error('기록이 삭제되었습니다.');
+        }
+
+        const ids = Array.isArray(item.photoIds)
+          ? item.photoIds
+          : [];
+
+        if (!ids.includes(photoId)) {
+          item.photoIds = [...ids, photoId];
+        }
+
+        return records;
       }
-    );
-
-    if (!recordStillExists) {
-      throw new Error('기록이 삭제되었습니다.');
-    }
-
-    // 비동기 처리 이후의 최신 기록에 사진 ID를 연결한다.
-    const nextRecords = runRecords.map(function (item) {
-      if (String(item.id) !== target.id) {
-        return item;
-      }
-
-      const photoIds = Array.isArray(item.photoIds)
-        ? item.photoIds
-        : [];
-
-      return {
-        ...item,
-        photoIds: [...photoIds, photoId]
-      };
-    });
-
-    const result = persistRunRecordsSafely(
-      nextRecords
     );
 
     if (!result.success) {
-      throw (
-        result.error ||
-        new Error('사진 연결 저장 실패')
-      );
+      throw result.error ||
+        new Error('사진 연결 저장 실패');
     }
 
     linked = true;
+
+    if (
+      !result.current ||
+      !frtRunningPhotoAccountMatches(target)
+    ) {
+      return;
+    }
+
     runRecords = result.records;
 
     renderRunRecords();
@@ -27122,8 +27717,9 @@ async function frtSaveRunningPhoto(event) {
     );
 
     if (status && isCurrentView()) {
-      status.textContent =
-        '사진을 저장하지 못했어요. 다시 시도해 주세요.';
+      status.textContent = linked
+        ? '사진은 저장됐어요. 기록을 다시 열어 주세요.'
+        : '사진을 저장하지 못했어요. 다시 시도해 주세요.';
     }
   } finally {
     // 기록 연결에 실패한 사진은 남겨두지 않는다.
@@ -29258,6 +29854,49 @@ function frtSetWriting(writing) {
     preventScroll: true
   });
 }
+// STEP 6-5-31-6-9 게시 기록 공통 저장 함수
+async function frtSavePublishedRecord(
+  owner,
+  epoch,
+  recordId,
+  photoId,
+  caption
+) {
+  const result = await frtSaveRecordChange(
+    owner,
+    epoch,
+    records => {
+      const item = records.find(
+        row => String(row.id) === recordId
+      );
+
+      if (!item) {
+        throw new Error(
+          '게시할 기록이 삭제되었습니다.'
+        );
+      }
+
+      item.publishedContentPhotoId = photoId;
+      item.publishedCaption = caption;
+      item.publishedAt = Date.now();
+
+      return records;
+    }
+  );
+
+  if (!result.success) {
+    throw result.error ||
+      new Error('게시 정보 저장 실패');
+  }
+
+  return {
+    ...result,
+    current: result.current &&
+      frtRecordsState.owner === owner &&
+      frtRecordsState.epoch === epoch
+  };
+}
+
 /* 편집한 이미지를 내 기록 프로필 피드에 게시 */
 async function frtPublishContentImage() {
   if (
@@ -29323,39 +29962,22 @@ async function frtPublishContentImage() {
       return;
     }
 
-    const latestRecord = runRecords.find(function (item) {
-      return String(item.id) === recordId;
-    });
-
-    if (!latestRecord) {
-      throw new Error('게시할 기록이 삭제되었습니다.');
-    }
-
-    // 비동기 저장 이후의 최신 기록에 게시 이미지를 연결한다.
-    const nextRecords = runRecords.map(function (item) {
-      if (String(item.id) !== recordId) {
-        return item;
-      }
-
-      return {
-        ...item,
-        publishedContentPhotoId: photoId,
-        publishedCaption: caption,
-        publishedAt: Date.now()
-      };
-    });
-
-    const result = persistRunRecordsSafely(nextRecords);
-
-    if (!result.success) {
-      throw (
-        result.error ||
-        new Error('게시 정보 저장 실패')
-      );
-    }
+   // STEP 6-5-31-6-9 단일 사진 게시 기록 연결
+    const result = await frtSavePublishedRecord(
+      owner,
+      frtContentState.epoch,
+      recordId,
+      photoId,
+      caption
+    );
 
     linked = true;
+
+    if (!result.current) return;
+
     runRecords = result.records;
+
+    if (!isCurrent()) return;
 
     if (String(selectedDetailRecord?.id) === recordId) {
       selectedDetailRecord = runRecords.find(function (item) {
@@ -29654,29 +30276,22 @@ async function frtSelectVisibility(visibility) {
 
     state.lastPublishedDraft = draft;
 
-    if (!runRecords.some(matches)) {
-      throw new Error('기록이 삭제됐어요.');
-    }
-
-    const next = runRecords.map(item =>
-      matches(item)
-        ? {
-            ...item,
-            publishedContentPhotoId: entries[0].id,
-            publishedCaption: draft.caption,
-            publishedAt: Date.now()
-          }
-        : item
+    // STEP 6-5-31-6-9 다중 사진 게시 기록 연결
+    const result = await frtSavePublishedRecord(
+      draft.owner,
+      state.epoch,
+      recordId,
+      entries[0].id,
+      draft.caption
     );
 
-    const result = persistRunRecordsSafely(next);
-
-    if (!result.success) {
-      throw result.error || new Error('기록 저장 실패');
-    }
-
     linked = true;
+
+    if (!result.current) return;
+
     runRecords = result.records;
+
+    if (!frtContentIsCurrent(session)) return;
 
     if (String(selectedDetailRecord?.id) === recordId) {
       selectedDetailRecord = runRecords.find(matches);
