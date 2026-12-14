@@ -1457,8 +1457,11 @@ async function frtSyncAccountRecords() {
   const client =
     window.freeRunTripSupabase;
 
-  const flight = {};
+ const flight = {};
   state.flight = flight;
+
+  // STEP 6-5-26 동기화 오류 진단
+  let syncStep = '로그인 확인';
 
   frtSetRecordsStatus(
     '기록을 동기화하고 있어요.'
@@ -1479,6 +1482,7 @@ async function frtSyncAccountRecords() {
       return;
     }
 
+    syncStep = '기기 기록 읽기';
     const snapshot =
       frtReadRecordsCache(owner);
 
@@ -1495,12 +1499,14 @@ async function frtSyncAccountRecords() {
       let response;
 
       if (change.action === 'delete') {
+        syncStep = '서버 삭제 반영';
         response = await client
           .from('frt_activity_records')
           .delete()
           .eq('user_id', owner)
           .eq('record_id', id);
       } else {
+        syncStep = '전송할 기록 확인';
         const record =
           snapshot.records.find(
             function (item) {
@@ -1523,6 +1529,7 @@ async function frtSyncAccountRecords() {
           ])
         ];
 
+        syncStep = '기기 사진 읽기';
         const photos =
           await getRunTripPhotosByIds(
             photoIds,
@@ -1537,6 +1544,7 @@ async function frtSyncAccountRecords() {
 
         if (!isCurrentAccount()) return;
 
+        syncStep = '기록 업로드';
         response = await client
           .from('frt_activity_records')
           .upsert(
@@ -1565,6 +1573,7 @@ async function frtSyncAccountRecords() {
 
       if (!isCurrentAccount()) return;
 
+      syncStep = '전송 결과 저장';
       const latest =
         frtReadRecordsCache(owner);
 
@@ -1596,6 +1605,7 @@ async function frtSyncAccountRecords() {
       ;
       offset += 100
     ) {
+      syncStep = '서버 기록 조회';
       const { data, error } =
         await client
           .from('frt_activity_records')
@@ -1614,6 +1624,7 @@ async function frtSyncAccountRecords() {
       if (!isCurrentAccount()) return;
 
       for (const row of data) {
+        syncStep = '기록 형식 검사';
         if (
           !row.data ||
           String(row.data.id) !==
@@ -1629,6 +1640,7 @@ async function frtSyncAccountRecords() {
           ...record
         } = row.data;
 
+        syncStep = '사진 저장';
         await frtStoreRemotePhotos(
           _frtPhotoEntries,
           owner
@@ -1642,6 +1654,7 @@ async function frtSyncAccountRecords() {
       if (data.length < 100) break;
     }
 
+    syncStep = '기록 병합';
     const latest =
       frtReadRecordsCache(owner);
 
@@ -1688,6 +1701,7 @@ async function frtSyncAccountRecords() {
         }
       );
 
+    syncStep = '기록 저장';
     localStorage.setItem(
       frtRecordsKey(owner),
       JSON.stringify(latest)
@@ -1706,6 +1720,7 @@ async function frtSyncAccountRecords() {
         : ''
     );
 
+    syncStep = '화면 갱신';
     frtRenderAccountRecords();
 
     if (hasPending) {
@@ -1717,9 +1732,20 @@ async function frtSyncAccountRecords() {
       error
     );
 
-    if (isCurrentAccount()) {
+        if (isCurrentAccount()) {
+      const kind = String(error?.name || 'Error');
+      const code = String(error?.code ?? '');
+
+      const label = /^[a-zA-Z]{1,40}$/.test(kind)
+        ? kind
+        : 'Error';
+
+      const detail = /^[A-Z0-9_]{1,24}$/.test(code)
+        ? ' / ' + code
+        : '';
+
       frtSetRecordsStatus(
-        '동기화하지 못했어요. 이 브라우저의 기록은 유지되며 연결 후 다시 시도해요.',
+        `동기화 실패 [${syncStep}] ${label}${detail}`,
         true
       );
     }
