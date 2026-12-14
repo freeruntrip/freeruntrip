@@ -13322,3 +13322,399 @@ body:has(#frtFollowDialog.frt-following-page[open]) {
 #profileFeedScreen .frt-published-caption {
   scroll-margin-top: calc(52px + env(safe-area-inset-top, 0px));
 }
+/* RunTrip 사진 기록 편집 - 경로 표시 및 숨김 버튼 */
+#frtContentEditor #frtRouteToggle {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #dce4ef;
+  border-radius: 12px;
+  background: #f5f7fa;
+  color: #203451;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.5;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+/* 버튼을 터치했을 때 */
+#frtContentEditor #frtRouteToggle:active:not(:disabled) {
+  background: #eaf0f6;
+}
+
+/* 일반 러닝 모드 및 경로가 없는 경우 숨김 */
+#frtContentEditor #frtRouteToggle[hidden] {
+  display: none;
+}
+/* =========================================
+   STEP 2 - 사진 편집 및 게시글 작성 화면 구분
+   ========================================= */
+
+/* 사진 편집 화면에서는 게시글 입력란 숨김 */
+#frtContentEditor:not(.frt-writing)
+.frt-content-caption-field {
+  display: none;
+}
+
+/* 게시글 작성 화면에서는 배경 사진 선택 영역 숨김 */
+#frtContentEditor.frt-writing
+.frt-content-photo-picker {
+  display: none;
+}
+
+/* 게시글 작성 화면에서는 경로 편집 버튼 숨김 */
+#frtContentEditor.frt-writing #frtRouteToggle {
+  display: none;
+}
+
+/* 게시글 작성 화면에서는 저장하기 버튼 숨김 */
+#frtContentEditor.frt-writing #frtContentSaveToPhoneBtn {
+  display: none;
+}
+
+/* 게시글 작성 화면에서는 게시글 입력란 표시 */
+#frtContentEditor.frt-writing
+.frt-content-caption-field {
+  display: block;
+}
+
+/* 게시글 작성 화면에서는 게시하기 버튼을 전체 너비로 표시 */
+#frtContentEditor.frt-writing
+.frt-content-editor-actions {
+  grid-template-columns: 1fr;
+}
+
+/* 게시글 작성 화면에서는 사진 편집 방지 */
+#frtContentEditor.frt-writing #frtContentCanvas {
+  pointer-events: none;
+  touch-action: auto;
+}
+/* =========================================
+   STEP 3 - 게시글 작성 페이지 사진 구성
+   ========================================= */
+
+/* 게시물 사진 영역 */
+#frtContentEditor #frtPostPhotos {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 24px;
+  box-sizing: border-box;
+}
+
+/* 사진 제목 및 개수 */
+#frtContentEditor .frt-post-photos-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  color: #203451;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+
+/* 사진 개수 */
+#frtContentEditor #frtPostPhotoCount {
+  color: #718096;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* 사진 목록 가로 스크롤 */
+#frtContentEditor #frtPostPhotoList {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 4px 0 12px;
+  box-sizing: border-box;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+}
+
+/* 사진이 없을 때 빈 공간 제거 */
+#frtContentEditor #frtPostPhotoList:empty {
+  display: none;
+}
+
+/* 개별 사진 영역 */
+#frtContentEditor .frt-post-photo-item {
+  position: relative;
+  flex: 0 0 96px;
+  width: 96px;
+  scroll-snap-align: start;
+}
+
+/* 사진 썸네일 */
+#frtContentEditor .frt-post-photo-item img {
+  display: block;
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 12px;
+  background: #f5f7fa;
+}
+
+/* 앨범에서 선택 버튼 */
+#frtContentEditor #frtPostAlbumBtn {
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 14px;
+  border: 1px solid #dce4ef;
+  border-radius: 12px;
+  background: #f5f7fa;
+  color: #203451;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.5;
+  box-shadow: none;
+  box-sizing: border-box;
+}
+
+/* 앨범 버튼 터치 효과 */
+#frtContentEditor #frtPostAlbumBtn:active:not(:disabled) {
+  background: #eaf0f6;
+}
+/* =========================================
+   STEP 4-3 게시물 추가 사진 삭제 버튼
+   ========================================= */
+
+#frtContentEditor .frt-post-photo-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+
+  padding: 0;
+  margin: 0;
+
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 50%;
+
+  background: rgba(20, 30, 45, 0.72);
+  color: #ffffff;
+
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1;
+
+  box-shadow: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+/* 삭제 버튼 터치 효과 */
+#frtContentEditor .frt-post-photo-remove:active {
+  background: rgba(20, 30, 45, 0.95);
+  transform: scale(0.92);
+}
+/* =========================================
+   STEP 4-4 게시물 사진 길게 눌러 이동
+   ========================================= */
+
+/* 사진 선택 및 기본 메뉴 방지 */
+#frtContentEditor #frtPostPhotoList .frt-post-photo-item {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#frtContentEditor #frtPostPhotoList img {
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
+}
+
+/* 사진이 두 장 이상일 때 마우스 커서 */
+#frtContentEditor
+#frtPostPhotoList:has(.frt-post-photo-item:nth-child(2)) img {
+  cursor: grab;
+}
+
+/* 드래그 중 스크롤 보정 */
+#frtContentEditor #frtPostPhotoList.frt-sorting {
+  scroll-snap-type: none;
+  scroll-behavior: auto;
+}
+
+/* 길게 누른 사진 강조 */
+#frtContentEditor #frtPostPhotoList .frt-lifted {
+  z-index: 5;
+  border-radius: 12px;
+  box-shadow: 0 3px 9px #20345140;
+  outline: 2px solid #203451;
+  outline-offset: -2px;
+}
+
+/* 사진 이동 중 커서 */
+#frtContentEditor #frtPostPhotoList.frt-sorting img {
+  cursor: grabbing;
+}
+
+/* 사진 이동 중 삭제 버튼 숨김 */
+#frtContentEditor
+#frtPostPhotoList.frt-sorting
+.frt-post-photo-remove {
+  visibility: hidden;
+}
+
+/* 순서 변경 안내 문구 */
+#frtContentEditor #frtOrderHint {
+  margin: 4px 0 12px;
+  color: #596a80;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 기존 화살표 버튼 화면에서 숨김 */
+#frtContentEditor .frt-move {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* 키보드 접근성 유지 */
+#frtContentEditor .frt-move:focus-within {
+  width: 100%;
+  height: auto;
+  display: flex;
+  gap: 4px;
+  clip-path: none;
+  overflow: visible;
+  background: #ffffff;
+  z-index: 3;
+}
+
+#frtContentEditor .frt-move button {
+  flex: 1;
+  padding: 0;
+  min-width: 0;
+  font-size: 20px;
+}
+/* STEP 5-2 게시물 공개 설정 */
+#frtVisibilityDialog {
+  box-sizing: border-box;
+  width: min(340px, calc(100% - 32px));
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 22px;
+  background: #fff;
+  color: #172b45;
+  box-shadow: 0 16px 48px #10243b33;
+}
+
+#frtVisibilityDialog::backdrop {
+  background: rgba(12, 25, 44, 0.48);
+}
+
+#frtVisibilityDialog .frt-visibility-panel {
+  padding: 26px 20px 14px;
+  text-align: center;
+}
+
+#frtVisibilityTitle {
+  margin: 0;
+  font-size: 19px;
+  line-height: 1.4;
+}
+
+#frtVisibilityDialog .frt-visibility-description {
+  margin: 8px 0 22px;
+  color: #556579;
+  font-size: 14px;
+  line-height: 1.5;
+  word-break: keep-all;
+}
+
+#frtVisibilityDialog .frt-visibility-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+#frtVisibilityDialog button {
+  min-height: 48px;
+  border: 0;
+  border-radius: 14px;
+  background: #edf3f8;
+  color: #172b45;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#frtVisibilityDialog #frtVisibilityCancelBtn {
+  width: 100%;
+  margin-top: 8px;
+  background: transparent;
+  color: #556579;
+  font-size: 14px;
+}
+
+#frtVisibilityDialog button:active {
+  background: #c5f4e9;
+}
+
+#frtVisibilityDialog button:focus-visible {
+  outline: 2px solid #167669;
+  outline-offset: 2px;
+}
+/* STEP 6-5-5 프로필 다중 사진 크기 정상화 */
+
+#profileRecentRuns.frt-profile-expanded
+  > .recent-run-card > .frt-gallery,
+#frtPublicProfile .frt-profile-post-grid.frt-profile-expanded
+  > .recent-run-card > .frt-gallery {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 0;
+  max-height: none;
+  aspect-ratio: auto;
+  overflow: hidden;
+  background: #fff;
+}
+
+/* 첫 번째 사진의 원본 비율 유지 */
+#profileRecentRuns.frt-profile-expanded
+  .frt-gallery img.recent-run-photo,
+#frtPublicProfile .frt-profile-post-grid.frt-profile-expanded
+  .frt-gallery img.recent-run-photo {
+  display: block !important;
+  position: static !important;
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  max-height: none !important;
+  aspect-ratio: auto !important;
+  object-fit: contain !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+/* 추가 사진의 검은색 배경 제거 */
+#profileRecentRuns.frt-profile-expanded
+  .frt-gallery img,
+#frtPublicProfile .frt-profile-post-grid.frt-profile-expanded
+  .frt-gallery img {
+  background: #fff !important;
+  border-radius: 0 !important;
+}

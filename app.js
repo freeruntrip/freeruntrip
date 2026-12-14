@@ -27165,7 +27165,29 @@ document
     frtSaveRunningPhoto
   );
   /* 콘텐츠 편집 화면: 사진 선택 */
-const frtContentUI = {
+/* RunTrip 사진 기록 편집 - 경로 표시 및 숨김 */
+const routeBtn = document.getElementById('frtRouteToggle');
+let routeHidden = false;
+
+routeBtn.addEventListener('click', function () {
+  if (
+    !frtStatsEditingIsReady() ||
+    frtContentState.saving ||
+    frtContentState.publishing ||
+    frtContentState.statsDrag
+  ) {
+    return;
+  }
+
+  routeHidden = !routeHidden;
+
+  routeBtn.textContent = routeHidden
+    ? '경로 다시 표시'
+    : '경로 숨기기';
+
+  frtDrawContentPreview();
+});
+  const frtContentUI = {
   editor: document.getElementById('frtContentEditor'),
   open: document.getElementById('frtOpenContentEditorBtn'),
   close: document.getElementById('frtCloseContentEditorBtn'),
@@ -27219,7 +27241,25 @@ function frtCloseContentEditor() {
     return;
   }
 
+  // 게시글 작성 화면에서 사진 편집 화면으로 복귀
+  if (
+    frtContentUI.editor.classList.contains('frt-writing')
+  ) {
+    if (frtContentState.publishing) {
+      return;
+    }
+
+    frtSetWriting(false);
+
+    frtContentUI.status.textContent = '';
+
+    frtEnableStatsEditing();
+
+    return;
+  }
+
   frtContentState.open = false;
+  frtAlbumFiles.length = 0;
   frtContentState.session += 1;
   frtContentState.imageRequest += 1;
   frtContentState.image = null;
@@ -27359,10 +27399,14 @@ async function frtOpenContentEditor() {
   }
 
   const session = ++frtContentState.session;
+    frtAlbumFiles.length = 0;
 
   frtContentState.open = true;
   frtContentState.saving = false;
   frtContentState.publishing = false;
+
+  // 항상 사진 편집 화면부터 시작
+  frtSetWriting(false);
   frtContentState.owner = frtRecordsState.owner;
   frtContentState.epoch = frtRecordsState.epoch;
   frtContentState.record = normalizeActivityRecord(record);
@@ -27375,6 +27419,11 @@ async function frtOpenContentEditor() {
     scale: 1
   };
   frtContentState.statsMoodOnly = false;
+
+  routeHidden = false;
+  routeBtn.hidden = true;
+  routeBtn.textContent = '경로 숨기기';
+
   frtContentState.statsBounds = null;
   frtContentState.statsDrag = null;
   frtContentState.selectedElement = 'stats';
@@ -27587,12 +27636,19 @@ function frtDrawContentPreview() {
     height
   );
 
-  frtDrawContentRoute(
-    context,
-    record,
-    width,
-    height
-  );
+  // 러닝 및 RunTrip 사진 기록의 경로 표시 및 숨김
+  if (routeHidden) {
+    frtContentState.routeBounds = null;
+  } else {
+    frtDrawContentRoute(
+      context,
+      record,
+      width,
+      height
+    );
+
+    routeBtn.hidden = !frtContentState.routeBounds;
+  }
 
   // 사진 비율에 맞춰 기본 글자 크기를 정한다.
   const layout = frtContentState.statsLayout;
@@ -28340,9 +28396,10 @@ async function frtSaveContentImage() {
   if (
     !frtStatsEditingIsReady() ||
     frtContentState.saving ||
+    frtContentState.publishing ||
     !frtContentState.logoImage
   ) {
-    return;
+    return false;
   }
 
   const session = frtContentState.session;
@@ -28356,7 +28413,7 @@ async function frtSaveContentImage() {
   };
 
   frtContentState.saving = true;
-  frtContentUI.save.disabled = true;
+  frtEnableStatsEditing();
   frtContentUI.status.textContent =
     '저장할 이미지를 만들고 있어요.';
 
@@ -28420,6 +28477,10 @@ async function frtSaveContentImage() {
 
     frtContentUI.status.textContent =
       '이미지 다운로드를 요청했어요. 브라우저의 다운로드 목록을 확인해 주세요.';
+
+    // 다운로드 요청 후 현재 편집 화면인지 확인
+    return isCurrent();
+
   } catch (error) {
     console.error('콘텐츠 이미지 저장 실패:', error);
 
@@ -28480,7 +28541,7 @@ function frtLoadPublishedContentImages(container) {
 
           if (
             typeof source !== 'string' ||
-            !source.startsWith('data:image/png;base64,')
+            !/^data:image\/(png|jpeg);base64,/.test(source)
           ) {
             throw new Error('게시 이미지를 찾지 못했습니다.');
           }
@@ -28538,6 +28599,631 @@ async function frtRemoveUnusedContentPhoto(photoId, owner) {
   }
 }
 
+/* 게시하기 버튼 연속 터치 방지 타이머 */
+let frtPublishUnlockTimer;
+/* STEP 4-1 게시물 앨범 사진 선택 */
+const frtPostInput = document.getElementById('frtPostAlbumInput');
+const frtPostButton = document.getElementById('frtPostAlbumBtn');
+const frtAlbumFiles = [];
+let frtPickSession;
+/* STEP 4-4 게시물 사진 순서 변경 */
+let frtRecordIndex = 0;
+
+function frtMovePhoto(from, to) {
+  const total = frtAlbumFiles.length + 1;
+
+  if (
+    from === to ||
+    from < 0 ||
+    to < 0 ||
+    from >= total ||
+    to >= total ||
+    frtContentState.publishing
+  ) {
+    return;
+  }
+
+  // null은 편집한 기록 사진을 나타낸다.
+  const order = [...frtAlbumFiles];
+
+  order.splice(frtRecordIndex, 0, null);
+
+  const [photo] = order.splice(from, 1);
+
+  order.splice(to, 0, photo);
+
+  frtRecordIndex = order.indexOf(null);
+
+  frtAlbumFiles.splice(
+    0,
+    frtAlbumFiles.length,
+    ...order.filter(x => x !== null)
+  );
+
+  frtRenderPostPhotos();
+
+  frtContentUI.status.textContent =
+    `사진을 ${to + 1}번째로 옮겼어요.`;
+}
+
+function frtAddMoveButtons(list, record) {
+  record.dataset.record = 'true';
+  record.querySelector('.frt-move')?.remove();
+
+  let hint = document.getElementById('frtOrderHint');
+
+  if (!hint) {
+    hint = document.createElement('p');
+    hint.id = 'frtOrderHint';
+    hint.textContent =
+      '사진을 길게 눌러 순서를 변경할 수 있어요.';
+
+    list.after(hint);
+  }
+
+  hint.hidden = !frtAlbumFiles.length;
+
+  if (!frtAlbumFiles.length) {
+    frtRecordIndex = 0;
+    return;
+  }
+
+  // 기록 사진 위치 복원
+  list.insertBefore(
+    record,
+    list.children[frtRecordIndex + 1] || null
+  );
+
+  // 키보드 및 화면 읽기 접근성 유지
+  Array.from(list.children).forEach((item, pos) => {
+    item.querySelector('img').draggable = false;
+
+    const bar = document.createElement('div');
+    bar.className = 'frt-move';
+
+    for (const step of [-1, 1]) {
+      const to = pos + step;
+      const btn = document.createElement('button');
+
+      btn.type = 'button';
+      btn.textContent = step < 0 ? '←' : '→';
+
+      btn.disabled =
+        to < 0 || to >= list.children.length;
+
+      const name =
+        item === record ? '기록 사진' : '사진';
+
+      btn.setAttribute(
+        'aria-label',
+        `${pos + 1}번째 ${name} ${step < 0 ? '왼쪽' : '오른쪽'}으로 이동`
+      );
+
+      btn.addEventListener('click', () => {
+        if (
+          btn.disabled ||
+          !list.contains(btn) ||
+          frtContentState.publishing
+        ) {
+          return;
+        }
+
+        frtMovePhoto(pos, to);
+
+        const moved = list.children[to];
+
+        const buttons =
+          moved.querySelectorAll('.frt-move button');
+
+        const next = step < 0 ? 0 : 1;
+
+        buttons[
+          buttons[next].disabled ? 1 - next : next
+        ].focus();
+
+        moved.scrollIntoView({
+          block: 'nearest',
+          inline: 'nearest'
+        });
+      });
+
+      bar.appendChild(btn);
+    }
+
+    item.appendChild(bar);
+  });
+}
+
+/* 사진 길게 누르기 및 드래그 */
+(() => {
+  const list =
+    document.getElementById('frtPostPhotoList');
+
+  let drag = null;
+  let suppressClick = false;
+
+  function valid(d) {
+    return (
+      frtContentIsCurrent(d.session) &&
+      !frtContentState.publishing &&
+      frtContentUI.editor.classList.contains('frt-writing') &&
+      d.items.length === list.children.length &&
+      d.items.every(
+        (item, i) => list.children[i] === item
+      )
+    );
+  }
+
+  // 드래그 종료 또는 취소
+  function finish(commit = false) {
+    const d = drag;
+
+    if (!d) return;
+
+    drag = null;
+
+    clearTimeout(d.timer);
+
+    if (!d.active) return;
+
+    cancelAnimationFrame(d.frame);
+
+    list.classList.remove('frt-sorting');
+
+    for (const item of d.items) {
+      item.classList.remove('frt-lifted');
+      item.style.removeProperty('transform');
+    }
+
+    suppressClick = true;
+
+    if (
+      !commit ||
+      !valid(d) ||
+      d.to === d.from
+    ) {
+      return;
+    }
+
+    frtMovePhoto(d.from, d.to);
+
+    list.children[d.to].scrollIntoView({
+      block: 'nearest',
+      inline: 'nearest'
+    });
+  }
+
+  // 드래그 중 사진 위치 계산
+  function draw(d) {
+    if (!valid(d)) return finish();
+
+    const box = list.getBoundingClientRect();
+    const edge = Math.min(40, box.width / 5);
+
+    const speed =
+      d.x < box.left + edge
+        ? -1
+        : d.x > box.right - edge
+          ? 1
+          : 0;
+
+    // 가장자리 자동 스크롤
+    if (Math.abs(d.x - d.startX) > 8) {
+      list.scrollLeft += speed * 5;
+    }
+
+    const dx =
+      d.x - d.startX +
+      list.scrollLeft - d.left;
+
+    const last = d.items.length - 1;
+
+    const offset = Math.max(
+      -d.from * d.pitch,
+      Math.min(
+        (last - d.from) * d.pitch,
+        dx
+      )
+    );
+
+    d.to =
+      d.from + Math.round(offset / d.pitch);
+
+    d.items.forEach((item, i) => {
+      if (i === d.from) {
+        item.style.transform =
+          `translateX(${offset}px) scale(1.04)`;
+      } else {
+        const shift =
+          i > d.from && i <= d.to
+            ? -1
+            : i < d.from && i >= d.to
+              ? 1
+              : 0;
+
+        item.style.transform =
+          `translateX(${shift * d.pitch}px)`;
+      }
+    });
+  }
+
+  function tick() {
+    const d = drag;
+
+    if (!d?.active) return;
+
+    draw(d);
+
+    if (drag === d) {
+      d.frame = requestAnimationFrame(tick);
+    }
+  }
+
+  // 사진 길게 누르기 시작
+  function start(event, point, touch) {
+    suppressClick = false;
+
+    if (drag) finish();
+
+    const item = event.target.closest(
+      '.frt-post-photo-item'
+    );
+
+    if (
+      !item ||
+      event.target.closest('button') ||
+      list.children.length < 2
+    ) {
+      return;
+    }
+
+    const items = Array.from(list.children);
+    const from = items.indexOf(item);
+
+    if (from < 0) return;
+
+    const d = {
+      session: frtContentState.session,
+      items,
+      from,
+      to: from,
+      touch,
+      x: point.clientX,
+      startX: point.clientX,
+      startY: point.clientY,
+      left: list.scrollLeft,
+      active: false
+    };
+
+    drag = d;
+
+    // 0.35초 동안 길게 누르면 드래그 활성화
+    d.timer = setTimeout(() => {
+      if (drag !== d) return;
+
+      if (
+        !valid(d) ||
+        Math.abs(list.scrollLeft - d.left) > 2
+      ) {
+        return finish();
+      }
+
+      d.pitch =
+        items[1].offsetLeft -
+        items[0].offsetLeft;
+
+      if (d.pitch <= 0) return finish();
+
+      d.active = true;
+
+      list.classList.add('frt-sorting');
+      item.classList.add('frt-lifted');
+
+      tick();
+    }, 350);
+  }
+
+  // 손가락 또는 마우스 이동
+  function move(event, point) {
+    const d = drag;
+
+    if (!d) return;
+
+    if (!d.active) {
+      if (
+        Math.hypot(
+          point.clientX - d.startX,
+          point.clientY - d.startY
+        ) > 8
+      ) {
+        finish();
+      }
+
+      return;
+    }
+
+    if (!event.cancelable) return finish();
+
+    event.preventDefault();
+
+    d.x = point.clientX;
+
+    draw(d);
+  }
+
+  // 스마트폰 터치 시작
+  list.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) {
+      return finish();
+    }
+
+    start(e, e.touches[0], true);
+  }, { passive: true });
+
+  // 스마트폰 터치 이동
+  list.addEventListener('touchmove', e => {
+    if (!drag?.touch) return;
+
+    if (e.touches.length !== 1) {
+      return finish();
+    }
+
+    move(e, e.touches[0]);
+  }, { passive: false });
+
+  // 스마트폰 터치 종료
+  list.addEventListener('touchend', e => {
+    if (!drag?.touch) return;
+
+    if (drag.active && e.cancelable) {
+      e.preventDefault();
+    }
+
+    finish(e.touches.length === 0);
+  }, { passive: false });
+
+  list.addEventListener('touchcancel', () => {
+    finish();
+  });
+
+  // PC 마우스 드래그
+  list.addEventListener('mousedown', e => {
+    if (
+      e.button === 0 &&
+      !drag &&
+      !e.sourceCapabilities?.firesTouchEvents
+    ) {
+      start(e, e, false);
+    }
+  });
+
+  window.addEventListener('mousemove', e => {
+    if (drag && !drag.touch) {
+      move(e, e);
+    }
+  });
+
+  window.addEventListener('mouseup', e => {
+    if (drag && !drag.touch) {
+      finish(e.button === 0);
+    }
+  });
+
+  // 이미지 기본 메뉴 방지
+  list.addEventListener('contextmenu', e => {
+    if (
+      e.target.closest('.frt-post-photo-item') &&
+      !e.target.closest('button')
+    ) {
+      e.preventDefault();
+    }
+  });
+
+  // 드래그 직후 잘못된 클릭 방지
+  list.addEventListener('click', e => {
+    if (suppressClick && e.detail) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      suppressClick = false;
+    }
+  }, true);
+
+  // 화면 전환 시 드래그 취소
+  window.addEventListener('blur', () => {
+    finish();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    finish();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      finish();
+    }
+  });
+})();
+/* STEP 4-2 게시물 사진 목록 표시 */
+function frtRenderPostPhotos() {
+  const list = document.getElementById('frtPostPhotoList');
+  const count = document.getElementById('frtPostPhotoCount');
+  const record =
+    list.querySelector('[data-record]') ||
+    list.firstElementChild;
+
+  if (!record) return;
+
+  // 편집한 기록 사진 유지
+  list.replaceChildren(record);
+
+  // 앨범에서 선택한 사진 표시
+  frtAlbumFiles.forEach((file, index) => {
+    const item = document.createElement('div');
+    item.className = 'frt-post-photo-item';
+
+    const image = new Image();
+    image.alt = `앨범 사진 ${index + 1}`;
+
+    const url = URL.createObjectURL(file);
+
+    image.onload = () => URL.revokeObjectURL(url);
+
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      image.alt = '사진을 열 수 없어요';
+    };
+
+    image.src = url;
+
+    item.appendChild(image);
+        // STEP 4-3 추가 사진 삭제 버튼
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'frt-post-photo-remove';
+    removeBtn.textContent = '×';
+    removeBtn.setAttribute(
+      'aria-label',
+      `앨범 사진 ${index + 1} 삭제`
+    );
+
+    removeBtn.addEventListener('click', () => {
+      if (frtContentState.publishing || !list.contains(item)) {
+        return;
+      }
+
+      if (index < frtRecordIndex) {
+        frtRecordIndex--;
+      }
+      frtAlbumFiles.splice(index, 1);
+      frtRenderPostPhotos();
+
+      frtContentUI.status.textContent =
+        `사진 한 장을 뺐어요. 현재 총 ${frtAlbumFiles.length + 1}장이에요.`;
+    });
+
+    item.appendChild(removeBtn);
+    list.appendChild(item);
+  });
+
+  // 전체 사진 개수 표시
+  count.textContent = `${1 + frtAlbumFiles.length} / 7장`;
+
+  // 최대 개수 도달 시 앨범 버튼 비활성화
+  frtPostButton.disabled = frtAlbumFiles.length >= 6;
+  frtAddMoveButtons(list, record);
+}
+
+// 앨범에서 선택 버튼
+frtPostButton.addEventListener('click', () => {
+  if (frtContentState.publishing) return;
+
+  frtPickSession = frtContentState.session;
+  frtPostInput.click();
+});
+
+// 여러 장 사진 선택
+frtPostInput.addEventListener('change', () => {
+  const files = Array.from(frtPostInput.files);
+  frtPostInput.value = '';
+
+  if (
+    !files.length ||
+    !frtContentIsCurrent(frtPickSession) ||
+    !frtContentUI.editor.classList.contains('frt-writing') ||
+    frtContentState.publishing
+  ) {
+    return;
+  }
+
+  // 기록 사진 1장과 추가 사진 최대 6장
+  const remaining = 6 - frtAlbumFiles.length;
+
+  if (files.length > remaining) {
+    frtContentUI.status.textContent = remaining
+      ? `사진을 ${remaining}장까지 더 선택할 수 있어요. 다시 선택해 주세요.`
+      : '기록 사진을 포함해 최대 7장까지 선택할 수 있어요.';
+    return;
+  }
+
+  frtAlbumFiles.push(...files);
+  frtRenderPostPhotos();
+
+  frtContentUI.status.textContent =
+    `기록 사진을 포함해 총 ${frtAlbumFiles.length + 1}장을 선택했어요.`;
+});
+
+/* 사진 편집 화면과 게시글 작성 화면 전환 */
+function frtSetWriting(writing) {
+  frtContentState.lastPublishedDraft = null;
+  window.clearTimeout(frtPublishUnlockTimer);
+  const {
+    editor,
+    close,
+    canvas,
+    publish
+  } = frtContentUI;
+
+  // 화면 전환
+  editor.classList.toggle('frt-writing', writing);
+
+  // 게시글 작성 중 사진 편집 방지
+  canvas.inert = writing;
+    // STEP 3-3 게시글 작성용 기록 사진
+  const list = document.getElementById('frtPostPhotoList');
+  const count = document.getElementById('frtPostPhotoCount');
+
+  list.replaceChildren();
+  count.textContent = '';
+
+  if (writing) {
+    const thumb = document.createElement('canvas');
+    thumb.width = 192;
+    thumb.height = Math.round(192 * canvas.height / canvas.width);
+    const ctx = thumb.getContext('2d');
+
+    if (ctx) {
+      ctx.drawImage(canvas, 0, 0, thumb.width, thumb.height);
+
+      const item = document.createElement('div');
+      item.className = 'frt-post-photo-item';
+
+      const image = document.createElement('img');
+      image.alt = '편집한 기록 사진';
+      image.src = thumb.toDataURL('image/png');
+
+      item.appendChild(image);
+      list.appendChild(item);
+      frtRenderPostPhotos();
+    }
+  }
+
+  // 하단 버튼 이름 변경
+  publish.textContent = writing
+    ? '게시하기'
+    : '다음';
+
+  // 상단 제목 변경
+  document.getElementById(
+    'frtContentEditorTitle'
+  ).textContent = writing
+    ? '게시글 작성'
+    : '공유하기';
+
+  // 뒤로가기 버튼 접근성 이름 변경
+  close.setAttribute(
+    'aria-label',
+    writing
+      ? '사진 편집으로 돌아가기'
+      : '상세 기록으로 돌아가기'
+  );
+
+  // 화면 상단으로 이동
+  editor.scrollTop = 0;
+
+  close.focus({
+    preventScroll: true
+  });
+}
 /* 편집한 이미지를 내 기록 프로필 피드에 게시 */
 async function frtPublishContentImage() {
   if (
@@ -28688,9 +29374,410 @@ async function frtPublishContentImage() {
   }
 }
 
+/* STEP 5-4 게시물 공개 범위 선택 */
+/* STEP 6-1 게시할 사진 순서와 공개 범위 확정 */
+function frtBuildPostDraft(visibility) {
+  if (visibility !== 'public' && visibility !== 'private') {
+    throw new Error('공개 범위를 다시 선택해 주세요.');
+  }
+
+  const { session, record, owner, imageRequest } =
+    frtContentState;
+
+  if (
+    !frtContentIsCurrent(session) ||
+    !frtContentUI.editor.classList.contains('frt-writing') ||
+    !owner ||
+    owner === 'guest' ||
+    record?.id == null
+  ) {
+    throw new Error(
+      '로그인과 작성 중인 기록을 확인해 주세요.'
+    );
+  }
+
+  const photos = frtAlbumFiles.map(file => ({
+    kind: 'album',
+    file
+  }));
+
+  if (
+    photos.length > 6 ||
+    !Number.isInteger(frtRecordIndex) ||
+    frtRecordIndex < 0 ||
+    frtRecordIndex > photos.length
+  ) {
+    throw new Error(
+      '사진 개수와 순서를 다시 확인해 주세요.'
+    );
+  }
+
+  // 기록 사진을 사용자가 지정한 위치에 삽입
+  photos.splice(frtRecordIndex, 0, {
+    kind: 'record'
+  });
+
+  return {
+    session,
+    imageRequest,
+    owner,
+    recordId: String(record.id),
+    visibility,
+    caption: document.getElementById('frtContentCaption')
+      .value.trim().slice(0, 2200),
+    photos
+  };
+}
+/* STEP 6-2 게시 사진 변환 및 계정별 임시 저장 */
+async function frtStagePostPhotos(draft) {
+  const {
+    session,
+    owner,
+    recordId,
+    imageRequest,
+    photos
+  } = draft;
+
+  function checkCurrent() {
+    if (
+      !frtContentIsCurrent(session) ||
+      frtContentState.owner !== owner ||
+      frtContentState.imageRequest !== imageRequest ||
+      String(frtContentState.record?.id) !== recordId ||
+      !frtContentUI.editor.classList.contains('frt-writing')
+    ) {
+      throw new Error(
+        '작성 중인 기록이나 계정이 변경됐어요.'
+      );
+    }
+  }
+
+  checkCurrent();
+
+  if (
+    !frtContentState.image ||
+    !frtContentState.logoImage
+  ) {
+    throw new Error(
+      '기록 사진을 다시 확인해 주세요.'
+    );
+  }
+
+  const recordImage =
+    frtContentUI.canvas.toDataURL('image/png');
+
+  const entries = [];
+
+  for (const photo of photos) {
+    const isRecord = photo.kind === 'record';
+
+    const dataUrl = isRecord
+      ? recordImage
+      : await compressRunPhoto(photo.file);
+
+    checkCurrent();
+
+    const mimeType = isRecord
+      ? 'image/png'
+      : 'image/jpeg';
+
+    if (
+      !dataUrl.startsWith(
+        'data:' + mimeType + ';base64,'
+      )
+    ) {
+      throw new Error(
+        '사진을 변환하지 못했어요.'
+      );
+    }
+
+    entries.push({
+      id: 'content-' + crypto.randomUUID(),
+      recordId,
+      source: 'published-content',
+      capturedAt: new Date().toISOString(),
+      mimeType,
+      dataUrl
+    });
+  }
+
+  await frtStoreRemotePhotos(entries, owner);
+
+  try {
+    checkCurrent();
+  } catch (error) {
+    await Promise.all(
+      entries.map(entry =>
+        frtRemoveUnusedContentPhoto(entry.id, owner)
+      )
+    );
+
+    throw error;
+  }
+
+  return entries;
+}
+const frtVisibilityDialog = document.getElementById(
+  'frtVisibilityDialog'
+);
+
+const frtVisibilityPublicBtn = document.getElementById(
+  'frtVisibilityPublicBtn'
+);
+
+const frtVisibilityPrivateBtn = document.getElementById(
+  'frtVisibilityPrivateBtn'
+);
+
+const frtVisibilityCancelBtn = document.getElementById(
+  'frtVisibilityCancelBtn'
+);
+
+// STEP 6-4-3 공개·비공개 선택 후 실제 게시
+async function frtSelectVisibility(visibility) {
+  const state = frtContentState;
+  const session = state.session;
+  const caption = document.getElementById('frtContentCaption');
+  const status = frtContentUI.status;
+
+  if (
+    !frtVisibilityDialog?.open ||
+    state.saving ||
+    state.publishing ||
+    !frtContentIsCurrent(session) ||
+    !frtContentUI.editor.classList.contains('frt-writing')
+  ) {
+    return;
+  }
+
+  frtVisibilityDialog.close(visibility);
+
+  if (typeof window.frtSocialPublishPost !== 'function') {
+    status.textContent =
+      '게시 기능을 불러오지 못했어요. 새로고침해 주세요.';
+    return;
+  }
+
+  let draft;
+  let entries = [];
+  let linked = false;
+  let posted = false;
+
+  state.publishing = true;
+  caption.readOnly = true;
+  frtEnableStatsEditing();
+
+  try {
+    draft = frtBuildPostDraft(visibility);
+        // STEP 6-4-4 동일한 내용의 중복 게시 방지
+    const last = state.lastPublishedDraft;
+
+    if (
+      last &&
+      last.session === draft.session &&
+      last.owner === draft.owner &&
+      last.recordId === draft.recordId &&
+      last.imageRequest === draft.imageRequest &&
+      last.visibility === draft.visibility &&
+      last.caption === draft.caption &&
+      last.photos.length === draft.photos.length &&
+      last.photos.every((photo, i) =>
+        photo.kind === draft.photos[i].kind &&
+        photo.file === draft.photos[i].file
+      )
+    ) {
+      status.textContent =
+        '같은 내용과 공개 범위로 이미 게시했어요.';
+      return;
+    }
+
+    const { recordId } = draft;
+
+    const matches = item =>
+      String(item.id) === recordId;
+
+    status.textContent = '사진을 준비하고 있어요.';
+
+    entries = await frtStagePostPhotos(draft);
+
+    if (
+      !frtContentIsCurrent(session) ||
+      !runRecords.some(matches)
+    ) {
+      throw new Error('게시할 기록을 확인할 수 없어요.');
+    }
+
+    status.textContent = '게시하고 있어요.';
+
+    state.lastPublishedDraft = null;
+    await window.frtSocialPublishPost(draft, entries);
+
+    posted = true;
+
+    if (!frtContentIsCurrent(session)) {
+      return;
+    }
+
+    state.lastPublishedDraft = draft;
+
+    if (!runRecords.some(matches)) {
+      throw new Error('기록이 삭제됐어요.');
+    }
+
+    const next = runRecords.map(item =>
+      matches(item)
+        ? {
+            ...item,
+            publishedContentPhotoId: entries[0].id,
+            publishedCaption: draft.caption,
+            publishedAt: Date.now()
+          }
+        : item
+    );
+
+    const result = persistRunRecordsSafely(next);
+
+    if (!result.success) {
+      throw result.error || new Error('기록 저장 실패');
+    }
+
+    linked = true;
+    runRecords = result.records;
+
+    if (String(selectedDetailRecord?.id) === recordId) {
+      selectedDetailRecord = runRecords.find(matches);
+    }
+
+    renderRunRecords();
+    renderRecordProfileFeed();
+
+    status.textContent = visibility === 'private'
+      ? '비공개로 게시했어요.'
+      : '공개로 게시했어요.';
+
+  } catch (error) {
+    console.error('게시 처리 오류:', error);
+
+    if (frtContentIsCurrent(session)) {
+        if (!entries.length) {
+        status.textContent =
+          '사진과 게시 정보를 준비하지 못했어요. 다시 시도해 주세요.';
+        return;
+      }
+      status.textContent = posted
+        ? '게시는 완료됐지만 기기 기록이나 화면 갱신에 실패했어요.'
+        : '게시 완료를 확인하지 못했어요. 프로필을 먼저 확인해 주세요.';
+    }
+
+  } finally {
+    if (state.session === session) {
+      state.publishing = false;
+
+      if (frtContentIsCurrent(session)) {
+        frtEnableStatsEditing();
+      }
+    }
+
+    if (!state.publishing) {
+      caption.readOnly = false;
+    }
+
+    await Promise.allSettled(
+      entries.slice(linked ? 1 : 0).map(entry =>
+        frtRemoveUnusedContentPhoto(
+          entry.id,
+          draft.owner
+        )
+      )
+    );
+  }
+}
+
+// 공개 버튼
+frtVisibilityPublicBtn?.addEventListener(
+  'click',
+  function () {
+    frtSelectVisibility('public');
+  }
+);
+
+// 비공개 버튼
+frtVisibilityPrivateBtn?.addEventListener(
+  'click',
+  function () {
+    frtSelectVisibility('private');
+  }
+);
+
+// 취소 버튼
+frtVisibilityCancelBtn?.addEventListener(
+  'click',
+  function () {
+    frtVisibilityDialog.close('cancel');
+  }
+);
+/* 다음 버튼 및 게시하기 버튼 동작 구분 */
 frtContentUI.publish?.addEventListener(
   'click',
-  frtPublishContentImage
+  async function () {
+    if (
+      frtContentState.saving ||
+      frtContentState.publishing ||
+      !frtStatsEditingIsReady()
+    ) {
+      return;
+    }
+
+    const writing =
+      frtContentUI.editor.classList.contains(
+        'frt-writing'
+      );
+
+        // STEP 5-3 게시물 공개 설정창 열기
+    if (writing) {
+      const dialog = document.getElementById(
+        'frtVisibilityDialog'
+      );
+
+      if (!dialog || typeof dialog.showModal !== 'function') {
+        frtContentUI.status.textContent =
+          '공개 설정 창을 열 수 없어요.';
+        return;
+      }
+
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+
+      return;
+    }
+
+    // 사진 편집 화면에서는 이미지 저장 후 다음 화면으로 이동
+    const session = frtContentState.session;
+
+    const saved = await frtSaveContentImage();
+
+    if (
+      saved !== true ||
+      !frtContentIsCurrent(session)
+    ) {
+      return;
+    }
+
+        frtSetWriting(true);
+
+    // 화면 전환 직후 연속 터치로 인한 게시 방지
+    frtContentUI.publish.disabled = true;
+
+    frtPublishUnlockTimer = window.setTimeout(function () {
+      if (
+        frtContentIsCurrent(session) &&
+        frtContentUI.editor.classList.contains('frt-writing')
+      ) {
+        frtEnableStatsEditing();
+      }
+    }, 700);
+  }
 );
 /* 기록 프로필 전용: 브라우저 기본 뒤로가기 연결 */
 (() => {

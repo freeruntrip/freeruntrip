@@ -1839,7 +1839,14 @@
         사진과 러닝 기록을 합성하는 미리보기입니다.
       </canvas>
     </div>
-
+    <!-- RunTrip 경로 표시 및 숨김 버튼 -->
+    <button
+      id="frtRouteToggle"
+      type="button"
+      hidden
+    >
+      경로 숨기기
+    </button>
         <fieldset
       id="frtContentEditControls"
       disabled
@@ -1852,8 +1859,40 @@
       role="status"
       aria-live="polite"
     ></p>
+    <div class="frt-content-caption-field">
+            <!-- STEP 3 - 게시물 사진 구성 -->
+      <section
+        id="frtPostPhotos"
+        aria-label="게시물 사진"
+      >
+        <div class="frt-post-photos-header">
+          <span>사진</span>
+          <span
+            id="frtPostPhotoCount"
+            aria-live="polite"
+          ></span>
+        </div>
 
-        <div class="frt-content-caption-field">
+        <div
+          id="frtPostPhotoList"
+          class="frt-post-photo-list"
+        ></div>
+
+        <button
+          id="frtPostAlbumBtn"
+          type="button"
+        >
+          앨범에서 선택
+        </button>
+
+        <input
+          id="frtPostAlbumInput"
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+        />
+      </section>
       <label for="frtContentCaption">게시글</label>
       <textarea
         id="frtContentCaption"
@@ -1875,11 +1914,40 @@
     type="button"
     disabled
   >
-    게시하기
+    다음
   </button>
 </footer>
   </div>
 </section>
+<!-- STEP 5-1 게시물 공개 설정 -->
+<dialog id="frtVisibilityDialog"
+        aria-labelledby="frtVisibilityTitle">
+
+  <div class="frt-visibility-panel">
+
+    <h2 id="frtVisibilityTitle">게시물 공개 설정</h2>
+
+    <p class="frt-visibility-description">
+      게시물의 공개 범위를 선택해 주세요.
+    </p>
+
+    <div class="frt-visibility-options">
+      <button id="frtVisibilityPublicBtn" type="button">
+        공개
+      </button>
+
+      <button id="frtVisibilityPrivateBtn" type="button">
+        비공개
+      </button>
+    </div>
+
+    <button id="frtVisibilityCancelBtn"
+            type="button" autofocus>
+      취소
+    </button>
+
+  </div>
+</dialog>
 <script src="runtrip-destination.js"></script>
 <script src="runtrip-voice-guidance.js"></script>
 <script src="app.js"></script>
