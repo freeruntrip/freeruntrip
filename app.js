@@ -6262,6 +6262,14 @@ function renderRecordProfileFeed() {
     return;
   }
 
+  // STEP 6-5-13-3 내 프로필 서버 게시물 연결
+  window.frtCompleteOwnGrid?.(
+    profileRecentRuns,
+    frtRecordsState.owner,
+    frtRecordsState.epoch,
+    publishedRecords
+  );
+
   if (publishedRecords.length === 0) {
     profileRecentRuns.innerHTML = `
       <div class="feed-card small-feed-card">

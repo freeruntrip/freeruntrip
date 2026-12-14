@@ -9380,7 +9380,7 @@ body {
   background: #fff;
 }
 
-#frtHomeFeedRoot .frt-social-card > :not(img) {
+#frtHomeFeedRoot .frt-social-card > :not(img):not(.frt-gallery) {
   margin-left: 16px;
   margin-right: 16px;
 }

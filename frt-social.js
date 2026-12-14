@@ -2365,7 +2365,213 @@
       }
     });
   }
-    // 프로필 사진을 기존 공유 게시물에 연결
+    // STEP 6-5-13-2 내 기록프로필 서버 게시물 보완
+  let ownGridRevision = 0;
+
+  window.frtCompleteOwnGrid = async function (
+    grid, owner, epoch, localPosts
+  ) {
+    const revision = ++ownGridRevision;
+    const screen = grid.closest('#profileFeedScreen');
+
+    const valid = () =>
+      revision === ownGridRevision &&
+      grid.isConnected &&
+      frtRecordsState.owner === owner &&
+      frtRecordsState.epoch === epoch &&
+      frtRecordsState.ready &&
+      screen &&
+      !screen.classList.contains('hidden') &&
+      !screen.classList.contains('frt-viewing-public-profile');
+
+    await Promise.resolve();
+
+    if (!owner || owner === 'guest' || !valid()) return;
+
+    try {
+      if ((await user()).id !== owner || !valid()) return;
+
+      // 기존 게시물 중복 방지
+      const known = new Map(
+        localPosts.map(p => [
+          String(p.id),
+          Number(p.publishedAt || p.id) || 0
+        ])
+      );
+
+      const additions = [];
+
+      // 현재 계정의 서버 게시물을 50개씩 조회
+      for (let offset = 0; valid(); offset += 50) {
+        const rows = checked(
+          await client
+            .from('frt_social_posts')
+            .select(
+              'id,user_id,source_record_id,image_path,extra_image_paths,caption,created_at,updated_at'
+            )
+            .eq('user_id', owner)
+            .order('updated_at', { ascending: false })
+            .order('id')
+            .range(offset, offset + 49)
+        ) || [];
+
+        if (!valid()) return;
+
+        const batch = [];
+
+        for (const post of rows) {
+          const id = String(post.source_record_id);
+
+          if (post.user_id !== owner || known.has(id)) {
+            continue;
+          }
+
+          known.set(
+            id,
+            Date.parse(post.updated_at || post.created_at) || 0
+          );
+
+          batch.push(post);
+        }
+
+        // 서버 게시물 대표 사진 불러오기
+        for (let i = 0; i < batch.length; i += 6) {
+          if (!valid()) return;
+
+          await Promise.all(
+            batch.slice(i, i + 6).map(async post => {
+              const card = el(
+                'div',
+                undefined,
+                'feed-card recent-run-card'
+              );
+
+              try {
+                const data = checked(
+                  await bucket.createSignedUrl(
+                    post.image_path,
+                    3600
+                  )
+                );
+
+                if (!valid()) return;
+
+                if (!data?.signedUrl) {
+                  throw new Error('이미지 주소 없음');
+                }
+
+                const image = el(
+                  'img',
+                  undefined,
+                  'recent-run-photo'
+                );
+
+                image.dataset.frtSourceRecord =
+                  encodeURIComponent(
+                    String(post.source_record_id)
+                  );
+
+                image.alt = '내 기록 게시물';
+                image.loading = 'lazy';
+                image.src = data.signedUrl;
+
+                card.append(image);
+
+              } catch (error) {
+                card.append(
+                  el('p', '게시물 사진을 불러오지 못했어요.')
+                );
+              }
+
+              if (post.caption) {
+                card.append(
+                  el(
+                    'p',
+                    post.caption,
+                    'frt-published-caption'
+                  )
+                );
+              }
+
+              additions.push({
+                card,
+                time: known.get(
+                  String(post.source_record_id)
+                )
+              });
+            })
+          );
+        }
+
+        if (rows.length < 50) break;
+      }
+
+      // 계정이 변경됐거나 추가 게시물이 없으면 종료
+      if (
+        !valid() ||
+        !additions.length ||
+        (await user()).id !== owner ||
+        !valid()
+      ) {
+        return;
+      }
+
+      // 게시물 상세 화면을 보고 있다면 닫은 후 갱신
+      if (grid.classList.contains('frt-profile-expanded')) {
+        const observer = new MutationObserver(() => {
+          if (
+            !valid() ||
+            !grid.classList.contains('frt-profile-expanded')
+          ) {
+            observer.disconnect();
+
+            if (valid()) {
+              window.frtCompleteOwnGrid(
+                grid, owner, epoch, localPosts
+              );
+            }
+          }
+        });
+
+        observer.observe(grid, {
+          attributes: true,
+          attributeFilter: ['class'],
+          childList: true
+        });
+
+        return;
+      }
+
+      // 기존 게시물과 서버 게시물 합치기
+      for (const card of grid.querySelectorAll(
+        ':scope > .recent-run-card'
+      )) {
+        const id = card.querySelector(
+          '[data-frt-source-record]'
+        )?.dataset.frtSourceRecord;
+
+        additions.push({
+          card,
+          time: known.get(
+            decodeURIComponent(id || '')
+          ) || 0
+        });
+      }
+
+      // 최신 게시물 순서로 정렬
+      additions.sort((a, b) => b.time - a.time);
+
+      grid.replaceChildren(
+        ...additions.map(item => item.card)
+      );
+
+    } catch (error) {
+      if (valid()) {
+        console.warn('내 게시물 추가 조회 실패', error);
+      }
+    }
+  };
+  // 프로필 사진을 기존 공유 게시물에 연결
   async function getProfilePostLinks(grid, current) {
     const images = Array.from(
       grid.querySelectorAll(
