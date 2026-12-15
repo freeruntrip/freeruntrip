@@ -1595,24 +1595,42 @@ async function frtSaveRecordChange(owner, epoch, change) {
     };
   }
 }
-function frtScheduleRecordsSync(delay = 400) {
-  clearTimeout(frtRecordsState.timer);
+function frtScheduleRecordsSync(delay = 400, resume = false) {
+  const state = frtRecordsState;
 
-  if (!frtRecordsState.ready) return;
+  if (!state.ready) return;
 
-  if (frtRecordsState.owner === 'guest') {
+  if (state.owner === 'guest') {
     frtSetRecordsStatus(
       '게스트 기록은 이 브라우저에만 저장돼요.'
     );
     return;
   }
 
-  frtRecordsState.timer = setTimeout(
-    function () {
-      void frtSyncAccountRecords();
-    },
-    delay
-  );
+  // 이미 예약된 동기화가 있으면 화면 복귀 요청 통합
+  if (resume && state.timer != null) return;
+
+  // 동기화 진행 중에는 추가 요청의 종류만 기록
+  if (state.flight) {
+    if (!resume) {
+      state.flight.again = true;
+    } else {
+      state.flight.resumed = true;
+    }
+    return;
+  }
+
+  clearTimeout(state.timer);
+
+  const epoch = state.epoch;
+
+  state.timer = setTimeout(() => {
+    if (epoch !== state.epoch) return;
+
+    state.timer = null;
+
+    void frtSyncAccountRecords();
+  }, delay);
 }
 
 async function frtStoreRemotePhotos(
@@ -1692,7 +1710,10 @@ async function frtSyncAccountRecords() {
   const client =
     window.freeRunTripSupabase;
 
- const flight = {};
+  const flight = {
+    started: Date.now()
+  };
+
   state.flight = flight;
 
   // STEP 6-5-26 동기화 오류 진단
@@ -1858,120 +1879,154 @@ async function frtSyncAccountRecords() {
       }
     }
 
-    /*
-      현재 계정의 서버 기록을
-      100개씩 나누어 불러온다.
-    */
-    const remote = [];
+    // STEP 1. 계정별 기록 ID와 수정 시각을 먼저 비교한다.
+    const active = () => isCurrentAccount() && state.ready;
+    const previous = new Map(
+      snapshot.records.map(record => [String(record.id), record])
+    );
+    const versions = new Map(snapshot.frtVersionsV1 || []);
+    const server = new Map();
+    const retry = () => {
+      if (active()) frtScheduleRecordsSync(1000);
+    };
 
-    for (
-      let offset = 0;
-      ;
-      offset += 100
-    ) {
-      syncStep = '서버 기록 조회';
-      const { data, error } =
-        await client
-          .from('frt_activity_records')
-          .select('record_id,data')
-          .eq('user_id', owner)
-          .order(
-            'record_id',
-            { ascending: true }
-          )
-          .range(
-            offset,
-            offset + 99
-          );
+    syncStep = '서버 기록 목록 확인';
+    let total;
+    let cursor;
+    do {
+      let query = client
+        .from('frt_activity_records')
+        .select('record_id,updated_at', { count: 'exact' })
+        .eq('user_id', owner)
+        .order('record_id', { ascending: true })
+        .limit(500);
 
+      if (cursor !== undefined) query = query.gt('record_id', cursor);
+      const { data, count, error } = await query;
       if (error) throw error;
-      if (!isCurrentAccount()) return;
-
-      for (const row of data) {
-        syncStep = '기록 형식 검사';
-        if (
-          !row.data ||
-          String(row.data.id) !==
-            row.record_id
-        ) {
-          throw new Error(
-            '서버 기록 형식을 확인하지 못했어요.'
-          );
-        }
-
-        const {
-          _frtPhotoEntries = [],
-          ...record
-        } = row.data;
-
-        syncStep = '사진 저장';
-        await frtStoreRemotePhotos(
-          _frtPhotoEntries,
-          owner
-        );
-
-        if (!isCurrentAccount()) return;
-
-        remote.push(record);
+      if (!active()) return;
+      if (!Array.isArray(data) || !Number.isInteger(count) ||
+          count < data.length || (count > 0 && !data.length)) {
+        throw new Error('기록 목록을 끝까지 확인하지 못했어요.');
       }
+      if (total === undefined) total = count;
+      if (server.size + count !== total) {
+        throw new Error('조회 중 서버 기록 수가 바뀌었어요.');
+      }
+      for (const row of data) {
+        const id = row.record_id;
+        if (typeof id !== 'string' || !id || server.has(id)) {
+          throw new Error('기록 ID를 확인하지 못했어요.');
+        }
+        server.set(id, row.updated_at);
+        cursor = id;
+      }
+    } while (server.size < total);
 
-      if (data.length < 100) break;
+    // 사진 DB가 따로 비워진 경우도 복구한다. 사진 본문은 읽지 않는다.
+    const photoIdsFor = record => [
+      ...(record.photoIds || []),
+      ...(record.publishedContentPhotoId ? [record.publishedContentPhotoId] : [])
+    ];
+    let photoKeys = new Set();
+    if (versions.size && snapshot.records.some(r => photoIdsFor(r).length)) {
+      syncStep = '기기 사진 목록 확인';
+      const db = await openRunTripPhotoDatabase(owner);
+      try {
+        photoKeys = new Set(await new Promise((resolve, reject) => {
+          const tx = db.transaction(RUNTRIP_PHOTO_STORE_NAME, 'readonly');
+          const req = tx.objectStore(RUNTRIP_PHOTO_STORE_NAME).getAllKeys();
+          tx.oncomplete = () => resolve(req.result);
+          tx.onabort = () => reject(tx.error || new Error('사진 목록 조회 실패'));
+        }));
+      } finally {
+        db.close();
+      }
+    }
+    if (!active()) return;
+
+    const merged = new Map();
+    const needed = [];
+    for (const [id, stamp] of server) {
+      const record = previous.get(id);
+      if (record && stamp && versions.get(id) === stamp &&
+          !snapshot.pending[id] &&
+          photoIdsFor(record).every(key => photoKeys.has(key))) {
+        merged.set(id, record);
+      } else {
+        needed.push(id);
+      }
     }
 
-        // STEP 6-5-31-7 서버 기록 병합 및 저장
-    syncStep = '기록 병합';
+    // 변경된 본문만 가져온다. 응답이 불완전하면 기존 기록을 유지한다.
+    syncStep = '변경된 기록 조회';
+    const photos = new Map();
+    for (let i = 0; i < needed.length; i += 20) {
+      const ids = needed.slice(i, i + 20);
+      const missing = new Set(ids);
+      const { data, error } = await client
+        .from('frt_activity_records')
+        .select('record_id,updated_at,data')
+        .eq('user_id', owner)
+        .in('record_id', ids);
+      if (error) throw error;
+      if (!active()) return;
+      for (const row of data) {
+        const id = row.record_id;
+        if (!missing.delete(id) || row.data?.id == null ||
+            String(row.data.id) !== id || row.updated_at !== server.get(id)) {
+          throw new Error('기록이 변경됐거나 응답이 올바르지 않아요.');
+        }
+        const { _frtPhotoEntries = [], ...record } = row.data;
+        if (!Array.isArray(_frtPhotoEntries)) {
+          throw new Error('기록 사진 형식을 확인하지 못했어요.');
+        }
+        photos.set(id, _frtPhotoEntries);
+        merged.set(id, record);
+      }
+      if (missing.size) throw new Error('일부 기록을 받지 못했어요.');
+    }
 
+    // 다른 탭이 먼저 동기화를 마쳤으면 그 결과를 덮어쓰지 않는다.
+    const generation = snapshot.frtSyncGeneration;
+    const latest = FRT_USE_RECORD_DB
+      ? await frtLoadAccountCache(owner)
+      : frtReadRecordsCache(owner);
+    if (!active()) return;
+    if (latest.frtSyncGeneration !== generation) return retry();
+
+    syncStep = '변경된 사진 저장';
+    for (const [id, entries] of photos) {
+      if (!active()) return;
+      if (!latest.pending[id]) await frtStoreRemotePhotos(entries, owner);
+    }
+
+    syncStep = '기록 병합';
     let mergedRecords;
     let hasPending;
-
     await updateCache(cache => {
-      const merged = new Map(
-        remote.map(item => [
-          String(item.id),
-          item
-        ])
-      );
-
-      const local = new Map(
-        cache.records.map(item => [
-          String(item.id),
-          item
-        ])
-      );
-
-      // 동기화 도중 변경된 기기 기록 보호
-      for (
-        const [id, change] of
-        Object.entries(cache.pending)
-      ) {
+      if (cache.frtSyncGeneration !== generation) return;
+      const local = new Map(cache.records.map(r => [String(r.id), r]));
+      for (const [id, change] of Object.entries(cache.pending)) {
+        server.delete(id);
         if (change.action === 'delete') {
           merged.delete(id);
-
         } else if (local.has(id)) {
           merged.set(id, local.get(id));
-
         } else {
-          throw new Error(
-            '전송 대기 기록을 찾지 못했어요.'
-          );
+          throw new Error('전송 대기 기록을 찾지 못했어요.');
         }
       }
-
-      mergedRecords = [...merged.values()].sort(
-        (a, b) => Number(b.id) - Number(a.id)
-      );
-
+      mergedRecords = [...merged.values()].sort((a, b) => Number(b.id) - Number(a.id));
       cache.records = mergedRecords;
-
-      hasPending =
-        Object.keys(cache.pending).length > 0;
-
-      syncStep = '기록 저장';
+      cache.frtVersionsV1 = [...server];
+      cache.frtSyncGeneration = (generation || 0) + 1;
+      hasPending = Object.keys(cache.pending).length > 0;
     });
+    if (!active()) return;
+    if (!mergedRecords) return retry();
 
-    if (!isCurrentAccount() || !state.ready) {
-      return;
-    }
+
 
     runRecords = mergedRecords;
 
@@ -2010,9 +2065,22 @@ async function frtSyncAccountRecords() {
         true
       );
     }
-  } finally {
+    } finally {
     if (state.flight === flight) {
       state.flight = null;
+
+      // 동기화 실패 또는 긴 동기화 도중 화면에 복귀한 경우
+      const refresh =
+        flight.resumed &&
+        (
+          state.failed ||
+          Date.now() - flight.started >= 1500
+        );
+
+      // 실제 변경 사항 또는 필요한 재조회만 한 번 예약
+      if (flight.again || refresh) {
+        frtScheduleRecordsSync(400);
+      }
     }
   }
 }
@@ -27274,23 +27342,20 @@ window.addEventListener(
   }
 );
 
+function frtOnRecordsResume() {
+  if (document.visibilityState === 'visible') {
+    frtScheduleRecordsSync(350, true);
+  }
+}
+
 window.addEventListener(
   'focus',
-  function () {
-    frtScheduleRecordsSync(0);
-  }
+  frtOnRecordsResume
 );
 
 document.addEventListener(
   'visibilitychange',
-  function () {
-    if (
-      document.visibilityState ===
-      'visible'
-    ) {
-      frtScheduleRecordsSync(0);
-    }
-  }
+  frtOnRecordsResume
 );
 
 window.addEventListener(
