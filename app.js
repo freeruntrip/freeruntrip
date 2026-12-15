@@ -30466,19 +30466,24 @@ frtContentUI.publish?.addEventListener(
       return;
     }
 
-    // 사진 편집 화면에서는 이미지 저장 후 다음 화면으로 이동
+        // STEP 1. 다운로드 없이 게시글 작성 화면으로 이동
     const session = frtContentState.session;
 
-    const saved = await frtSaveContentImage();
-
     if (
-      saved !== true ||
-      !frtContentIsCurrent(session)
+      !frtContentState.logoImage ||
+      frtContentUI.publish.disabled
     ) {
       return;
     }
 
-        frtSetWriting(true);
+    // 현재 편집 상태 확정
+    frtStopContentDrag();
+    frtDrawContentPreview();
+
+    frtContentUI.status.textContent = '';
+
+    // 편집 결과를 유지한 상태로 다음 화면 이동
+    frtSetWriting(true);
 
     // 화면 전환 직후 연속 터치로 인한 게시 방지
     frtContentUI.publish.disabled = true;
