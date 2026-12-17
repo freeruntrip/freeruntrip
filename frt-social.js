@@ -41,6 +41,11 @@
     badge.setAttribute('aria-live', 'polite');
     badge.setAttribute('aria-atomic', 'true');
     badge.style.cssText = 'position:absolute;top:12px;right:12px;z-index:2;pointer-events:none;color:white;background:rgba(12,22,36,.76);border-radius:20px;font:600 13px/20px system-ui;padding:3px 10px;';
+    // STEP 1-4 본인 프로필 게시물 관리 버튼 공간 확보
+    if (first.closest('#profileRecentRuns.frt-profile-expanded')) {
+      badge.style.right = '60px';
+    }
+
     first.before(frame);
     frame.append(track, badge);
 
@@ -486,6 +491,168 @@
       throw error;
     }
   }
+    // STEP 5-2 기존 사진 경로 재사용 및 새 사진 업로드
+  async function frtEditPhotoPaths(draft, originals, isCurrent) {
+    const { photos, owner } = draft;
+
+    function check() {
+      if (!isCurrent()) {
+        throw new Error('수정 중인 게시물이나 계정이 변경됐어요.');
+      }
+    }
+
+    check();
+
+    if (!Array.isArray(photos) || photos.length < 1 || photos.length > 7) {
+      throw new Error('사진은 1~7장까지 게시할 수 있어요.');
+    }
+
+    const entries = [];
+    const paths = [];
+
+    for (const photo of photos) {
+      if (!photo.file) {
+        if (!originals.includes(photo) ||
+            !photo.path?.startsWith(owner + '/')) {
+          throw new Error('기존 사진을 다시 확인해 주세요.');
+        }
+
+        paths.push(photo.path);
+        continue;
+      }
+
+      if (photo.kind === 'record') {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+
+          reader.onload = () => resolve(reader.result);
+
+          reader.onerror = reader.onabort = () =>
+            reject(new Error('기록 사진을 읽지 못했어요.'));
+
+          reader.readAsDataURL(photo.file);
+        });
+
+        entries.push({
+          dataUrl,
+          mimeType: 'image/png'
+        });
+
+      } else {
+        const dataUrl = await compressRunPhoto(photo.file);
+
+        entries.push({
+          dataUrl,
+          mimeType: 'image/jpeg'
+        });
+      }
+
+      check();
+      paths.push(null);
+    }
+
+    if (!entries.length) return paths;
+
+    const uploaded = await frtUploadPostPhotos(entries, owner);
+
+    check();
+
+    let index = 0;
+
+    return paths.map(path => path ?? uploaded[index++]);
+  }
+
+    // STEP 5-1 기존 게시물 한 건만 수정
+  async function frtUpdateExistingPost(draft, paths) {
+    const { postId, owner, recordId, updatedAt, visibility, caption } = draft;
+
+    if (
+      !postId || !owner || owner === 'guest' ||
+      typeof recordId !== 'string' || !recordId.trim() ||
+      !updatedAt || !Number.isFinite(Date.parse(updatedAt)) ||
+      !['public', 'private'].includes(visibility) ||
+      typeof caption !== 'string' || caption.length > 2200 ||
+      !Array.isArray(paths) || paths.length < 1 || paths.length > 7 ||
+      paths.length !== draft.photos?.length ||
+      paths.some(path =>
+        typeof path !== 'string' || !path.startsWith(owner + '/')
+      )
+    ) {
+      throw new Error('게시물 정보와 사진을 다시 확인해 주세요.');
+    }
+
+    if ((await user()).id !== owner) {
+      throw new Error('계정이 변경됐어요. 로그인 계정을 확인해 주세요.');
+    }
+
+    const nextTime = Math.max(Date.now(), Date.parse(updatedAt) + 1);
+
+    const post = checked(
+      await client.from('frt_social_posts')
+        .update({
+          image_path: paths[0],
+          extra_image_paths: paths.slice(1),
+          caption: caption.trim(),
+          visibility,
+          updated_at: new Date(nextTime).toISOString()
+        })
+        .eq('id', postId)
+        .eq('user_id', owner)
+        .eq('source_record_id', recordId)
+        .eq('updated_at', updatedAt)
+        .select('id,updated_at')
+        .maybeSingle()
+    );
+
+    if (!post) {
+      throw new Error(
+        '게시물이 변경되었거나 수정할 수 없어요. 최신 게시물을 다시 확인해 주세요.'
+      );
+    }
+
+    return post;
+  }
+  // STEP 5-3 기존 게시물 수정 저장
+  window.frtSocialEditPost = async function (draft, originals, isCurrent) {
+    const { postId, owner, recordId, updatedAt } = draft;
+
+    if (!isCurrent() || (await user()).id !== owner) {
+      throw new Error('로그인 계정을 다시 확인해 주세요.');
+    }
+
+    const row = checked(
+      await client.from('frt_social_posts')
+        .select('id')
+        .eq('id', postId)
+        .eq('user_id', owner)
+        .eq('source_record_id', recordId)
+        .eq('updated_at', updatedAt)
+        .maybeSingle()
+    );
+
+    if (!row) {
+      throw new Error(
+        '게시물이 변경되었거나 수정할 수 없어요. 최신 게시물을 확인해 주세요.'
+      );
+    }
+
+    const paths = await frtEditPhotoPaths(
+      draft,
+      originals,
+      isCurrent
+    );
+
+    const saved = await frtUpdateExistingPost(draft, paths);
+
+    if (isCurrent()) {
+      void refresh().catch(error => {
+        console.warn('수정 후 홈피드 갱신 실패', error);
+      });
+    }
+
+    return saved;
+  };
+
     // STEP 6-4-2 공개 범위와 사진 순서 저장
   window.frtSocialPublishPost = async function (draft, entries) {
     const { owner, recordId, visibility, caption, photos } = draft;
@@ -2400,6 +2567,7 @@
       );
 
       const additions = [];
+      const serverIds = new Set();
 
       // 현재 계정의 서버 게시물을 50개씩 조회
       for (let offset = 0; valid(); offset += 50) {
@@ -2410,7 +2578,7 @@
               'id,user_id,source_record_id,image_path,extra_image_paths,caption,created_at,updated_at'
             )
             .eq('user_id', owner)
-            .order('updated_at', { ascending: false })
+            .order('created_at', { ascending: false })
             .order('id')
             .range(offset, offset + 49)
         ) || [];
@@ -2422,13 +2590,15 @@
         for (const post of rows) {
           const id = String(post.source_record_id);
 
-          if (post.user_id !== owner || known.has(id)) {
+          if (post.user_id !== owner || serverIds.has(id)) {
             continue;
           }
 
+          serverIds.add(id);
+
           known.set(
             id,
-            Date.parse(post.updated_at || post.created_at) || 0
+            Date.parse(post.created_at || post.updated_at) || 0
           );
 
           batch.push(post);
@@ -2478,6 +2648,15 @@
                 card.append(image);
 
               } catch (error) {
+                const key = String(post.source_record_id);
+
+                if (localPosts.some(
+                  item => String(item.id) === key
+                )) {
+                  serverIds.delete(key);
+                  return;
+                }
+
                 card.append(
                   el('p', '게시물 사진을 불러오지 못했어요.')
                 );
@@ -2550,11 +2729,13 @@
           '[data-frt-source-record]'
         )?.dataset.frtSourceRecord;
 
+        const key = decodeURIComponent(id || '');
+
+        if (serverIds.has(key)) continue;
+
         additions.push({
           card,
-          time: known.get(
-            decodeURIComponent(id || '')
-          ) || 0
+          time: known.get(key) || 0
         });
       }
 
@@ -2613,7 +2794,7 @@
       const rows = checked(
         await client
           .from('frt_social_posts')
-          .select('id,user_id,source_record_id,image_path,extra_image_paths')
+          .select('id,user_id,source_record_id,image_path,extra_image_paths,caption')
           .eq('user_id', current.id)
           .in(
             'source_record_id',
@@ -2652,7 +2833,371 @@
       .forEach(image => frtGalleryCleanup.get(image)?.());
   }
 
+    // STEP 1-1 게시물 수정 및 삭제 메뉴
+  const menuStyle = el('style');
+
+  menuStyle.textContent = `
+    #profileRecentRuns.frt-profile-expanded > .recent-run-card {
+      position: relative;
+    }
+
+    #profileRecentRuns .recent-run-card > button.frt-post-more {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 4;
+      display: grid;
+      place-items: center;
+      width: 44px;
+      height: 44px;
+      min-width: 0;
+      margin: 0;
+      border: 0;
+      padding: 0;
+      border-radius: 50%;
+      background: rgba(12, 22, 36, .78);
+      color: white;
+      font: 700 22px/1 system-ui;
+      cursor: pointer;
+    }
+
+    dialog.frt-post-sheet {
+      position: fixed;
+      inset: 0;
+      margin: auto auto 0;
+      width: min(100%, 520px);
+      max-width: 100%;
+      box-sizing: border-box;
+      border: 0;
+      border-radius: 22px 22px 0 0;
+      background: #fff;
+      padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .frt-post-sheet::backdrop {
+      background: rgba(9, 22, 40, .46);
+    }
+
+    .frt-post-sheet > button {
+      display: block;
+      width: 100%;
+      min-height: 54px;
+      border: 0;
+      margin: 0;
+      background: white;
+      color: #182b49;
+      font: 600 16px/1.4 system-ui;
+      cursor: pointer;
+    }
+
+    .frt-post-sheet > .frt-remove {
+      color: #bd2339;
+      border-top: 1px solid #edf0f4;
+    }
+
+    .frt-post-sheet > .frt-cancel {
+      background: #eff3f7;
+      border-radius: 14px;
+    }
+
+    body:has(dialog.frt-post-sheet[open]) {
+      overflow: hidden;
+    }
+  `;
+
+  document.head.append(menuStyle);
+
+  let postSheet = null;
+
+  // 게시물 관리 메뉴 초기화
+  function clearPostMenu(grid) {
+    if (grid.id !== 'profileRecentRuns') return;
+
+    postSheet?.close();
+
+    grid.querySelectorAll('.frt-post-more')
+      .forEach(node => node.remove());
+  }
+
+  // 본인 게시물에만 관리 버튼 추가
+  function mountPostMenu(
+    grid,
+    card,
+    post,
+    owner,
+    currentView
+  ) {
+    const allowed = () =>
+      currentView() &&
+      grid.id === 'profileRecentRuns' &&
+      card.parentElement === grid &&
+      post.id &&
+      owner &&
+      post.user_id === owner &&
+      grid.closest(
+        '#profileFeedScreen:not(.hidden):not(.frt-viewing-public-profile)'
+      );
+
+    if (!allowed()) return;
+
+    const more = button('···', () => {
+      if (!allowed() || postSheet?.open) return;
+
+      const sheet = el(
+        'dialog',
+        undefined,
+        'frt-post-sheet'
+      );
+
+      postSheet = sheet;
+
+      sheet.setAttribute('aria-label', '게시물 관리');
+
+      const cancel = button('취소', () => {
+        sheet.close();
+      });
+
+      cancel.className = 'frt-cancel';
+      cancel.autofocus = true;
+
+      // STEP 1에서는 선택 대상만 확인
+      function select(label) {
+        sheet.close();
+
+        if (!allowed()) return;
+
+        window.alert(
+          label + ' 선택 (STEP 1)\n' +
+          '게시물 ID: ' + post.id + '\n' +
+          '기록 ID: ' + post.source_record_id + '\n' +
+          '변경된 내용은 없습니다.'
+        );
+      }
+
+            // STEP 2-1 기존 게시물 데이터 불러오기
+      async function loadEdit() {
+        if (!allowed() || !sheet.open || edit.disabled) {
+          return;
+        }
+
+        edit.disabled = true;
+
+        const active = () =>
+          postSheet === sheet &&
+          sheet.open &&
+          allowed();
+
+        const info = el(
+          'p',
+          '게시물을 불러오는 중이에요.'
+        );
+
+        info.style.cssText = `
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+          color: #182b49;
+          max-height: 30vh;
+          overflow: auto;
+        `;
+
+        sheet.replaceChildren(info, cancel);
+
+        cancel.focus();
+
+        try {
+          // 기존 운동 기록 ID 확인
+          const recordId = String(
+            post.source_record_id
+          );
+
+          // STEP 2-2 본인 게시물의 최신 정보 조회
+          const row = checked(
+            await client
+              .from('frt_social_posts')
+              .select(
+                'id,user_id,source_record_id,image_path,extra_image_paths,caption,visibility,updated_at'
+              )
+              .eq('id', post.id)
+              .eq('user_id', owner)
+              .eq('source_record_id', recordId)
+              .single()
+          );
+
+          if (!active()) return;
+
+          const extra = row?.extra_image_paths ?? [];
+
+          // 게시물 소유자 및 데이터 검증
+          if (
+            !row ||
+            row.id !== post.id ||
+            row.user_id !== owner ||
+            String(row.source_record_id) !== recordId ||
+            !['public', 'private'].includes(row.visibility) ||
+            !Array.isArray(extra) ||
+            extra.length > 6
+          ) {
+            throw new Error(
+              '게시물 정보 확인 실패'
+            );
+          }
+
+          // STEP 2-3 기존 사진 순서 유지
+          const paths = frtPostPaths(row);
+
+          if (paths.length !== 1 + extra.length) {
+            throw new Error(
+              '사진 경로 확인 실패'
+            );
+          }
+
+          // STEP 2-4 기존 사진의 임시 열람 주소 생성
+          const urls = await Promise.all(
+            paths.map(async path => {
+              const data = checked(
+                await bucket.createSignedUrl(
+                  path,
+                  3600
+                )
+              );
+
+              if (!data?.signedUrl) {
+                throw new Error(
+                  '사진 주소 확인 실패'
+                );
+              }
+
+              return data.signedUrl;
+            })
+          );
+
+          // 로그인 계정이 변경되었는지 재확인
+          const current = await user();
+
+          if (!active() || current.id !== owner) {
+            return sheet.close();
+          }
+
+          // STEP 2-5 기존 운동 기록 연결 확인
+          const record =
+            frtRecordsState.ready &&
+            frtRecordsState.owner === owner &&
+            runRecords.find(
+              item => String(item.id) === recordId
+            );
+
+          // STEP 2-6 게시물 수정용 데이터 구성
+          const draft = {
+            postId: row.id,
+            owner,
+            recordId,
+            updatedAt: row.updated_at,
+            caption: row.caption ?? '',
+            visibility: row.visibility,
+
+            photos: paths.map((path, i) => ({
+              path,
+              url: urls[i]
+            }))
+          };
+
+                    // STEP 3R 기존 게시글 작성 화면에 연결
+          if (
+            typeof window.frtOpenExistingPost !== 'function'
+          ) {
+            info.textContent =
+              '수정 화면을 찾지 못했어요. 새로고침해 주세요.';
+
+            return;
+          }
+
+          // 게시물 관리 하단 메뉴 닫기
+          sheet.close();
+
+          try {
+            // 기존 게시글 작성 페이지를 수정 모드로 열기
+            window.frtOpenExistingPost(
+              draft,
+              record,
+              more
+            );
+
+          } catch (error) {
+            console.error(
+              '게시물 수정 화면 열기 실패',
+              error
+            );
+
+            window.alert(
+              '수정 화면을 열지 못했어요. 로그인과 동기화 상태를 확인해 주세요.'
+            );
+          }
+
+        } catch (error) {
+          if (!active()) return;
+
+          info.textContent =
+            '게시물을 불러오지 못했어요. 닫고 다시 시도해 주세요.';
+
+          console.error(
+            'STEP 2',
+            error.message
+          );
+        }
+      }
+
+      const edit = button(
+        '게시물 수정',
+        loadEdit
+      );
+
+      const remove = button(
+        '게시물 삭제',
+        () => select('게시물 삭제')
+      );
+
+      remove.className = 'frt-remove';
+
+      sheet.append(edit, remove, cancel);
+
+      // 메뉴 바깥 영역을 누르면 닫기
+      sheet.addEventListener('click', event => {
+        if (event.target !== sheet) return;
+
+        const rect = sheet.getBoundingClientRect();
+
+        if (
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom ||
+          event.clientX < rect.left ||
+          event.clientX > rect.right
+        ) {
+          sheet.close();
+        }
+      });
+
+      sheet.addEventListener('close', () => {
+        sheet.remove();
+
+        if (postSheet === sheet) {
+          postSheet = null;
+        }
+      }, { once: true });
+
+      document.body.append(sheet);
+
+      sheet.showModal();
+    });
+
+    more.className = 'frt-post-more';
+
+    more.setAttribute('aria-label', '게시물 관리');
+    more.setAttribute('aria-haspopup', 'dialog');
+
+    card.append(more);
+  }
   async function mountProfileReactions(grid) {
+    clearPostMenu(grid);
     frtRestoreProfilePhotos(grid);
     const run =
       (profileReactionLoads.get(grid) || 0) + 1;
@@ -2746,8 +3291,45 @@
             return;
           }
 
-          // STEP 6-5-4 프로필 게시물 사진 슬라이드
+                    // STEP 6-5-4 프로필 게시물 사진 슬라이드
+          // STEP 5-5 수정한 최신 캡션 반영
+          if (
+            grid.id === 'profileRecentRuns' &&
+            post.user_id === current.id &&
+            post.caption !== undefined
+          ) {
+            const old = host.parentElement.querySelector(
+              ':scope > .frt-published-caption'
+            );
+
+            if (post.caption) {
+              const next = el(
+                'p',
+                post.caption,
+                'frt-published-caption'
+              );
+
+              if (old) {
+                old.replaceWith(next);
+              } else {
+                host.before(next);
+              }
+
+            } else {
+              old?.remove();
+            }
+          }
+
           frtMountGallery(image, post);
+
+          // STEP 1-2 본인 게시물 관리 버튼 연결
+          mountPostMenu(
+            grid,
+            host.parentElement,
+            post,
+            current.id,
+            currentView
+          );
 
           await appendPostReactions(
             post,
@@ -2895,6 +3477,7 @@
       const saved = active;
       active = null;
 
+      clearPostMenu(saved.grid);
       frtRestoreProfilePhotos(saved.grid);
 
       saved.grid.classList.remove('frt-profile-expanded');
@@ -3347,6 +3930,18 @@
 
       if (nextAccountId !== feedAccountId) {
         ++reactionAccountEpoch;
+
+        // STEP 3R 계정 변경 시 게시물 수정 화면 초기화
+        window.frtResetExistingPost?.();
+
+        // STEP 1-3 계정 변경 시 게시물 관리 메뉴 초기화
+        const ownGrid =
+          document.getElementById('profileRecentRuns');
+
+        if (ownGrid) {
+          clearPostMenu(ownGrid);
+        }
+
         postReactionViews.clear();
 
         feedAccountId = nextAccountId;

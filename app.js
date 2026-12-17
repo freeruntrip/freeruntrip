@@ -27932,6 +27932,9 @@ function frtContentIsCurrent(session) {
 }
 
 function frtCloseContentEditor() {
+  if (frtPostEdit?.target) return frtReturnToPost(frtPostEdit);
+  if (frtPostEdit) return frtExitExisting();
+
   if (!frtContentState.open) {
     return;
   }
@@ -27987,11 +27990,25 @@ async function frtSelectContentPhoto(
   source,
   selectedButton = null
 ) {
+  if (
+    frtPostEdit &&
+    (!frtPostEdit.target || frtContentState.saving)
+  ) {
+    return;
+  }
+
   const session = frtContentState.session;
   const request = ++frtContentState.imageRequest;
 
   if (!frtContentIsCurrent(session)) {
     return;
+  }
+
+  // STEP 4 사진 로딩 중 버튼 잠금
+  if (frtPostEdit) {
+    frtPostEdit.loading = true;
+    frtContentUI.publish.disabled = true;
+    frtContentUI.save.disabled = true;
   }
 
   frtContentUI.status.textContent =
@@ -28073,6 +28090,19 @@ async function frtSelectContentPhoto(
       frtContentUI.status.textContent =
         '사진을 불러오지 못했어요. 다른 사진을 선택해 주세요.';
     }
+  } finally {
+    // STEP 4 사진 로딩 완료 후 버튼 복구
+    if (
+      frtPostEdit?.target &&
+      frtContentIsCurrent(session) &&
+      request === frtContentState.imageRequest
+    ) {
+      frtPostEdit.loading = false;
+
+      if (frtContentState.image) {
+        frtEnableStatsEditing();
+      }
+    }
   }
 }
 
@@ -28105,10 +28135,23 @@ async function frtOpenContentEditor() {
   frtContentState.owner = frtRecordsState.owner;
   frtContentState.epoch = frtRecordsState.epoch;
   frtContentState.record = normalizeActivityRecord(record);
-   document.getElementById('frtContentCaption').value =
+
+  document.getElementById('frtContentCaption').value =
     String(record.publishedCaption || '');
+
+  frtContentState.previousFocus = document.activeElement;
+  frtContentState.previousOverflow = document.body.style.overflow;
+
+  document.body.style.overflow = 'hidden';
+
+  return frtPreparePhotoEditor(record, session);
+}
+
+// STEP 4 신규 게시와 게시물 수정 공통 공유하기 화면
+async function frtPreparePhotoEditor(record, session) {
   frtContentState.image = null;
-    frtContentState.statsLayout = {
+
+  frtContentState.statsLayout = {
     x: 0.5,
     y: 0.3,
     scale: 1
@@ -28135,13 +28178,14 @@ async function frtOpenContentEditor() {
     scale: 1
   };
   frtContentState.routeBounds = null;
-  frtContentState.previousFocus = document.activeElement;
-  frtContentState.previousOverflow = document.body.style.overflow;
-
-  document.body.style.overflow = 'hidden';
 
   frtContentUI.photos.replaceChildren();
   frtContentUI.canvas.classList.add('hidden');
+
+  // STEP 4-A 기록 사진 선택 안내
+  frtContentUI.hint.textContent =
+    '배경으로 사용할 기록 사진을 선택해 주세요.';
+
   frtContentUI.hint.classList.remove('hidden');
   frtContentUI.input.value = '';
 
@@ -28207,16 +28251,21 @@ async function frtOpenContentEditor() {
       frtContentUI.photos.appendChild(button);
     });
 
-    // 사용자가 이미 앨범 사진을 선택했다면 안내를 덮어쓰지 않는다.
-    if (!frtContentState.image) {
-      frtContentUI.status.textContent = '';
+    // STEP 4-A 기록에 사진이 없는 경우
+    if (!sources.length) {
+      frtContentUI.hint.textContent =
+        '사용할 수 있는 사진이 없어요. 상세 기록에서 사진을 남겨 주세요.';
     }
+
+    frtContentUI.status.textContent = '';
   } catch (error) {
     console.error('기록 사진 조회 실패:', error);
 
     if (frtContentIsCurrent(session)) {
-      frtContentUI.status.textContent =
-        '저장된 사진을 불러오지 못했어요. 앨범에서 선택할 수 있어요.';
+      frtContentUI.hint.textContent =
+        '기록 사진을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.';
+
+      frtContentUI.status.textContent = '';
     }
   }
 }
@@ -28231,34 +28280,9 @@ frtContentUI.close?.addEventListener(
   frtCloseContentEditor
 );
 
-frtContentUI.album?.addEventListener('click', function () {
-  if (!frtContentIsCurrent(frtContentState.session)) {
-    return;
-  }
-
-  frtContentUI.input.value = '';
-  frtContentUI.input.click();
-});
-
-frtContentUI.input?.addEventListener('change', async function () {
-  const file = frtContentUI.input.files?.[0];
-
-  if (
-    !file ||
-    !frtContentIsCurrent(frtContentState.session)
-  ) {
-    return;
-  }
-
-  const url = URL.createObjectURL(file);
-
-  try {
-    await frtSelectContentPhoto(url);
-  } finally {
-    URL.revokeObjectURL(url);
-    frtContentUI.input.value = '';
-  }
-});
+// STEP 4-A 공유하기에서는 기록에 저장된 사진만 사용
+frtContentUI.album?.remove();
+frtContentUI.input?.remove();
 
 frtContentUI.editor?.addEventListener('keydown', function (event) {
   if (!frtContentState.open) {
@@ -28277,7 +28301,7 @@ frtContentUI.editor?.addEventListener('keydown', function (event) {
 
   const focusable = Array.from(
     frtContentUI.editor.querySelectorAll(
-      'button, input, [tabindex]'
+      'button, input, select, [tabindex]'
     )
   ).filter(function (element) {
     return (
@@ -28770,7 +28794,9 @@ function frtSelectedContentBounds() {
 function frtEnableStatsEditing() {
   frtContentUI.controls.disabled = false;
 
+  // STEP 4 사진 로딩 중 저장 및 다음 버튼 잠금
   const busy =
+    frtPostEdit?.loading ||
     frtContentState.saving ||
     frtContentState.publishing;
 
@@ -29305,6 +29331,32 @@ let frtPickSession;
 let frtRecordIndex = 0;
 
 function frtMovePhoto(from, to) {
+  // STEP 3R 게시물 수정 모드 사진 순서 변경
+  if (frtPostEdit) {
+    const edit = frtPostEdit;
+    const photos = edit.photos;
+
+    if (
+      !frtEditActive(edit) ||
+      edit.target ||
+      from === to ||
+      from < 0 ||
+      to < 0 ||
+      from >= photos.length ||
+      to >= photos.length
+    ) {
+      return;
+    }
+
+    const [moved] = photos.splice(from, 1);
+
+    photos.splice(to, 0, moved);
+
+    frtRenderExisting(edit);
+
+    return;
+  }
+
   const total = frtAlbumFiles.length + 1;
 
   if (
@@ -29342,8 +29394,10 @@ function frtMovePhoto(from, to) {
 }
 
 function frtAddMoveButtons(list, record) {
-  record.dataset.record = 'true';
-  record.querySelector('.frt-move')?.remove();
+  if (record) {
+    record.dataset.record = 'true';
+    record.querySelector('.frt-move')?.remove();
+  }
 
   let hint = document.getElementById('frtOrderHint');
 
@@ -29356,18 +29410,24 @@ function frtAddMoveButtons(list, record) {
     list.after(hint);
   }
 
-  hint.hidden = !frtAlbumFiles.length;
+  // STEP 3R 신규 게시 및 기존 게시물 수정 공통 처리
+  hint.hidden = list.children.length < 2;
 
-  if (!frtAlbumFiles.length) {
-    frtRecordIndex = 0;
+  if (hint.hidden) {
+    if (record) {
+      frtRecordIndex = 0;
+    }
+
     return;
   }
 
-  // 기록 사진 위치 복원
-  list.insertBefore(
-    record,
-    list.children[frtRecordIndex + 1] || null
-  );
+  // 신규 게시물의 기록 사진 위치 복원
+  if (record) {
+    list.insertBefore(
+      record,
+      list.children[frtRecordIndex + 1] || null
+    );
+  }
 
   // 키보드 및 화면 읽기 접근성 유지
   Array.from(list.children).forEach((item, pos) => {
@@ -29830,6 +29890,11 @@ frtPostInput.addEventListener('change', () => {
     return;
   }
 
+  // STEP 3R 기존 게시물에 앨범 사진 추가
+  if (frtPostEdit) {
+    return frtAddExisting(files);
+  }
+
   // 기록 사진 1장과 추가 사진 최대 6장
   const remaining = 6 - frtAlbumFiles.length;
 
@@ -30256,6 +30321,11 @@ const frtVisibilityCancelBtn = document.getElementById(
 
 // STEP 6-4-3 공개·비공개 선택 후 실제 게시
 async function frtSelectVisibility(visibility) {
+  // STEP 5-3 기존 게시물 실제 수정 저장
+  if (frtPostEdit) {
+    return frtSaveExisting(visibility);
+  }
+
   const state = frtContentState;
   const session = state.session;
   const caption = document.getElementById('frtContentCaption');
@@ -30434,6 +30504,17 @@ frtVisibilityCancelBtn?.addEventListener(
 frtContentUI.publish?.addEventListener(
   'click',
   async function () {
+    // STEP 4 사진 다시 편집 및 게시물 수정 완료
+    if (frtPostEdit) {
+      // 공유하기 화면에서 다음 버튼 선택
+      if (frtPostEdit.target) {
+        return frtApplyPhoto(frtPostEdit);
+      }
+
+      // 게시물 수정 화면에서 수정 완료 선택
+      return frtEditVisibility();
+    }
+
     if (
       frtContentState.saving ||
       frtContentState.publishing ||
@@ -30662,6 +30743,12 @@ frtContentUI.publish?.addEventListener(
         return;
       }
 
+      // STEP 4 게시물 수정 및 사진 편집 뒤로가기
+      if (frtPostEdit) {
+        frtCloseContentEditor();
+        return;
+      }
+
       // 펼친 게시물은 사진 격자로 돌아간다.
       const collapse = screen.querySelector(
         '.frt-profile-list-bar > button'
@@ -30701,3 +30788,823 @@ frtContentUI.publish?.addEventListener(
     history.replaceState(cleanState(), '');
   }
 })();
+// STEP 3R 기존 게시글 작성 화면에서 게시물 수정
+let frtPostEdit = null;
+
+// 현재 수정 중인 게시물 및 로그인 계정 확인
+function frtEditActive(edit) {
+  return (
+    !!edit &&
+    frtPostEdit === edit &&
+    frtContentIsCurrent(edit.session) &&
+    edit.draft.owner === frtRecordsState.owner
+  );
+}
+
+// 기존 게시글 작성 페이지를 수정 모드로 열기
+window.frtOpenExistingPost = function (
+  draft,
+  record,
+  trigger
+) {
+  const s = frtContentState;
+  const ui = frtContentUI;
+
+  if (
+    s.open ||
+    s.publishing ||
+    !frtRecordsState.ready ||
+    !draft.owner ||
+    draft.owner === 'guest' ||
+    draft.owner !== frtRecordsState.owner ||
+    !draft.postId ||
+    !draft.photos.length ||
+    draft.photos.length > 7 ||
+    !['public', 'private'].includes(draft.visibility)
+  ) {
+    throw new Error(
+      '로그인과 게시물 정보를 다시 확인해 주세요.'
+    );
+  }
+
+  const item = record
+    ? normalizeActivityRecord(record)
+    : null;
+
+  const caption =
+    document.getElementById('frtContentCaption');
+
+  const session = ++s.session;
+
+  const edit = {
+    session,
+    draft,
+    photos: draft.photos.slice(),
+    trigger,
+    thumbs: new Map(),
+    visibility: draft.visibility,
+    originalLabel: ui.canvas.getAttribute('aria-label')
+  };
+
+  frtPostEdit = edit;
+
+  Object.assign(s, {
+    open: true,
+    saving: false,
+    owner: draft.owner,
+    epoch: frtRecordsState.epoch,
+    record: item,
+    image: null,
+    statsDrag: null,
+    previousFocus: trigger,
+    previousOverflow: document.body.style.overflow
+  });
+
+  try {
+    clearTimeout(frtPublishUnlockTimer);
+
+    s.imageRequest++;
+
+    frtAlbumFiles.length = 0;
+    frtRecordIndex = 0;
+
+    document.body.style.overflow = 'hidden';
+
+    // 기존 게시글 작성 화면 사용
+    ui.editor.classList.remove('hidden');
+    ui.editor.classList.add('frt-writing');
+
+    ui.canvas.inert = true;
+
+    ui.canvas.setAttribute(
+      'aria-label',
+      '게시물 첫 사진 미리보기'
+    );
+
+    ui.canvas.classList.add('hidden');
+    ui.hint.classList.add('hidden');
+
+    ui.controls.disabled = true;
+    ui.save.disabled = true;
+    ui.publish.disabled = true;
+
+    // 수정 모드 버튼 및 제목
+    ui.publish.textContent = '수정 완료';
+
+    ui.close.setAttribute(
+      'aria-label',
+      '게시물 상세로 돌아가기'
+    );
+
+    document.getElementById(
+      'frtContentEditorTitle'
+    ).textContent = '게시물 수정';
+
+    // 기존 캡션 복원
+    caption.readOnly = false;
+    caption.value = draft.caption;
+
+    edit.initialText = caption.value;
+
+    // 기존 게시물 사진 복원
+    frtRenderExisting(edit);
+
+    ui.editor.scrollTop = 0;
+
+    ui.close.focus({
+      preventScroll: true
+    });
+
+  } catch (error) {
+    frtExitExisting(true);
+    throw error;
+  }
+};
+
+// 사진 로딩 및 공개 범위 상태 확인
+function frtEditStatus(edit) {
+  // STEP 4 사진 다시 편집 중 상태 변경 방지
+  if (!frtEditActive(edit) || edit.target) return;
+
+  const ui = frtContentUI;
+  const photos = edit.photos;
+
+  const failed = photos.some(
+    p => edit.thumbs.get(p)?.failed
+  );
+
+  const ready = photos.every(
+    p => edit.thumbs.get(p)?.ready
+  );
+
+  ui.publish.disabled = !ready || failed;
+
+  const scope =
+    edit.visibility === 'private'
+      ? '비공개'
+      : '공개';
+
+  ui.status.textContent = failed
+    ? '불러오지 못한 사진이 있어요. 닫고 다시 시도해 주세요.'
+    : !ready
+      ? '사진을 불러오는 중이에요.'
+      : '현재 ' + scope;
+}
+
+// 상단 큰 사진 미리보기
+function frtEditCover(edit) {
+  // STEP 4 사진 다시 편집 중 미리보기 변경 방지
+  if (!frtEditActive(edit) || edit.target) return;
+
+  const canvas = frtContentUI.canvas;
+
+  const thumb =
+    edit.thumbs.get(edit.photos[0]);
+
+  canvas.classList.add('hidden');
+
+  if (!thumb?.ready) return;
+
+  const img = thumb.img;
+
+  const ratio = Math.min(
+    1,
+    1600 / Math.max(
+      img.naturalWidth,
+      img.naturalHeight
+    )
+  );
+
+  canvas.width = Math.max(
+    1,
+    Math.round(img.naturalWidth * ratio)
+  );
+
+  canvas.height = Math.max(
+    1,
+    Math.round(img.naturalHeight * ratio)
+  );
+
+  canvas.getContext('2d').drawImage(
+    img,
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+
+  canvas.classList.remove('hidden');
+}
+
+// 기존 게시물 사진 목록 표시
+function frtRenderExisting(edit) {
+  // STEP 4 사진 다시 편집 중 목록 변경 방지
+  if (!frtEditActive(edit) || edit.target) return;
+
+  const list =
+    document.getElementById('frtPostPhotoList');
+
+  // STEP 4 사진 선택 및 다시 편집 버튼 연결
+  frtPhotoEditActions(edit, list);
+
+  const { photos, thumbs } = edit;
+
+  list.replaceChildren();
+
+  photos.forEach((photo, i) => {
+    const item = document.createElement('div');
+
+    item.className = 'frt-post-photo-item';
+
+    let thumb = thumbs.get(photo);
+
+    // 이미 불러온 사진은 재사용
+    if (!thumb) {
+      const img = new Image();
+
+      thumb = {
+        img,
+        ready: false,
+        failed: false
+      };
+
+      thumbs.set(photo, thumb);
+
+      img.draggable = false;
+
+      const finish = ok => {
+        if (
+          !frtEditActive(edit) ||
+          !thumbs.has(photo)
+        ) {
+          return;
+        }
+
+        thumb.ready = ok;
+        thumb.failed = !ok;
+
+        if (edit.photos[0] === photo) {
+          frtEditCover(edit);
+        }
+
+        frtEditStatus(edit);
+      };
+
+      img.onload = () => finish(true);
+      img.onerror = () => finish(false);
+
+      img.src = photo.url;
+    }
+
+    thumb.img.alt = '게시물 사진 ' + (i + 1);
+
+    item.append(thumb.img);
+
+    // 사진 최소 1장 유지
+    if (photos.length > 1) {
+      const remove =
+        document.createElement('button');
+
+      remove.type = 'button';
+      remove.className = 'frt-post-photo-remove';
+      remove.textContent = '×';
+
+      remove.setAttribute(
+        'aria-label',
+        (i + 1) + '번 사진 빼기'
+      );
+
+      remove.onclick = () => {
+        if (
+          !frtEditActive(edit) ||
+          !list.contains(item)
+        ) {
+          return;
+        }
+
+        photos.splice(i, 1);
+
+        thumbs.delete(photo);
+
+        if (photo.file) {
+          URL.revokeObjectURL(photo.url);
+        }
+
+        frtRenderExisting(edit);
+      };
+
+      item.append(remove);
+    }
+
+    list.append(item);
+  });
+
+  // 사진 개수 표시
+  document.getElementById(
+    'frtPostPhotoCount'
+  ).textContent = photos.length + ' / 7장';
+
+  // 최대 7장 제한
+  frtPostButton.disabled = photos.length >= 7;
+
+  // 기존 사진 정렬 기능 재사용
+  frtAddMoveButtons(list, null);
+
+  frtEditCover(edit);
+  frtEditStatus(edit);
+}
+
+// 기존 게시물에 새로운 앨범 사진 추가
+function frtAddExisting(files) {
+  const edit = frtPostEdit;
+
+  if (!frtEditActive(edit)) return;
+
+  if (
+    files.length + edit.photos.length > 7 ||
+    files.some(
+      file =>
+        file.type &&
+        !file.type.startsWith('image/')
+    )
+  ) {
+    window.alert(
+      '사진만 선택해 주세요. 최대 ' +
+      (7 - edit.photos.length) +
+      '장을 추가할 수 있어요.'
+    );
+
+    return;
+  }
+
+  for (const file of files) {
+    edit.photos.push({
+      file,
+      url: URL.createObjectURL(file)
+    });
+  }
+
+  frtRenderExisting(edit);
+}
+
+// 기존 공개·비공개 선택창 열기
+function frtEditVisibility() {
+  const edit = frtPostEdit;
+
+  if (
+    !frtEditActive(edit) ||
+    frtContentUI.publish.disabled ||
+    frtVisibilityDialog.open
+  ) {
+    return;
+  }
+
+  const chosen =
+    edit.visibility === 'private'
+      ? frtVisibilityPrivateBtn
+      : frtVisibilityPublicBtn;
+
+  // 현재 공개 범위 표시
+  const mark = document.createTextNode(' ✓');
+
+  chosen.append(mark);
+
+  frtVisibilityDialog.addEventListener(
+    'close',
+    () => mark.remove(),
+    { once: true }
+  );
+
+  frtVisibilityDialog.showModal();
+
+  chosen.focus();
+}
+
+// STEP 5-3 기존 게시물 수정 저장
+async function frtSaveExisting(visibility) {
+  const edit = frtPostEdit;
+  const ui = frtContentUI;
+
+  if (
+    !frtEditActive(edit) ||
+    edit.target ||
+    edit.busy ||
+    !frtVisibilityDialog.open ||
+    ui.publish.disabled ||
+    !['public', 'private'].includes(visibility)
+  ) {
+    return;
+  }
+
+  frtVisibilityDialog.close(visibility);
+
+  edit.visibility = visibility;
+
+  const draft = {
+    ...edit.draft,
+    visibility,
+    photos: edit.photos.slice(),
+    caption: document.getElementById(
+      'frtContentCaption'
+    ).value
+  };
+
+  // 저장 중 중복 조작 방지
+  edit.busy = true;
+  ui.editor.inert = true;
+  ui.publish.disabled = true;
+
+  ui.status.textContent =
+    '수정 내용을 저장하고 있어요.';
+
+  try {
+    await window.frtSocialEditPost(
+      draft,
+      edit.draft.photos,
+      () => frtEditActive(edit)
+    );
+
+  } catch (error) {
+    console.error(
+      '게시물 수정 저장 오류',
+      error
+    );
+
+    if (frtEditActive(edit)) {
+      ui.status.textContent = error instanceof Error
+        ? error.message
+        : '저장 결과를 확인하지 못했어요. 게시물을 다시 확인해 주세요.';
+    }
+
+    return;
+
+  } finally {
+    if (frtPostEdit === edit) {
+      edit.busy = false;
+      ui.editor.inert = false;
+      ui.publish.disabled = false;
+    }
+  }
+
+  // 저장 성공 후 수정 화면 종료
+  if (!frtEditActive(edit)) return;
+
+  frtExitExisting(true);
+
+  renderRecordProfileFeed();
+}
+
+// 게시물 수정 종료 및 변경 사항 확인
+function frtExitExisting(force = false) {
+  const edit = frtPostEdit;
+
+  if (!edit || (edit.busy && !force)) return;
+
+  frtContentUI.editor.inert = false;
+
+  const caption =
+    document.getElementById('frtContentCaption');
+
+  const dirty =
+    edit.initialText !== caption.value ||
+    edit.draft.visibility !== edit.visibility ||
+    edit.photos.length !== edit.draft.photos.length ||
+    edit.photos.some(
+      (photo, i) =>
+        photo !== edit.draft.photos[i]
+    );
+
+  if (
+    !force &&
+    dirty &&
+    !window.confirm(
+      '수정한 내용을 저장하지 않고 돌아갈까요?'
+    )
+  ) {
+    return;
+  }
+
+  if (frtVisibilityDialog.open) {
+    frtVisibilityDialog.close('cancel');
+  }
+
+  // STEP 4 사진 다시 편집 버튼 및 저장 상태 초기화
+  edit.actions?.remove();
+  frtContentState.saving = false;
+
+  frtPostEdit = null;
+
+  edit.thumbs.clear();
+
+  for (const photo of edit.photos) {
+    if (photo.file) {
+      URL.revokeObjectURL(photo.url);
+    }
+  }
+
+  caption.value = '';
+
+  frtPostInput.value = '';
+  frtPostButton.disabled = false;
+
+  frtContentUI.status.textContent = '';
+
+  frtContentUI.canvas.setAttribute(
+    'aria-label',
+    edit.originalLabel ||
+      '사진과 러닝 기록 합성 미리보기'
+  );
+
+  frtSetWriting(false);
+
+  frtCloseContentEditor();
+}
+
+// 계정 변경 시 수정 화면 초기화
+window.frtResetExistingPost = () => {
+  frtExitExisting(true);
+};
+// STEP 4-17-1 사진 선택 및 다시 편집 버튼 생성
+function frtPhotoEditActions(edit, list) {
+  const row =
+    edit.actions ||= document.createElement('div');
+
+  row.style.cssText =
+    'display:flex;align-items:center;gap:8px;' +
+    'flex-wrap:wrap;margin:10px 0';
+
+  row.replaceChildren();
+
+  list.before(row);
+
+  const record = frtContentState.record;
+
+  // 기존 운동 기록 연결 확인
+  if (
+    !record ||
+    String(record.id) !== String(edit.draft.recordId)
+  ) {
+    row.textContent =
+      '운동 기록을 동기화하면 사진을 다시 편집할 수 있어요.';
+
+    return;
+  }
+
+  // STEP 4-B 기록 데이터가 합성된 사진 자동 확인
+  const targets = edit.photos.filter(photo =>
+    photo.kind === 'record' ||
+    (!photo.file && /\.png$/i.test(photo.path || ''))
+  );
+
+  // 기록 사진을 구분할 수 없는 경우
+  if (targets.length !== 1) {
+    row.remove();
+    return;
+  }
+
+  const target = targets[0];
+
+  // STEP 4-C 하단 기록 사진 편집 버튼
+  const button = document.createElement('button');
+
+  button.type = 'button';
+  button.id = 'frtEditRecordPhotoBtn';
+  button.textContent = '기록 사진 편집';
+
+  // 기존 상단 버튼 스타일 초기화
+  row.style.cssText = '';
+
+  row.append(button);
+
+  // 수정 완료 버튼 왼쪽으로 이동
+  frtContentUI.publish.before(row);
+
+  // STEP 4-B 기록 사진 다시 편집
+  button.onclick = () => {
+    if (
+      !frtEditActive(edit) ||
+      edit.target ||
+      frtVisibilityDialog.open ||
+      !edit.photos.includes(target)
+    ) {
+      return;
+    }
+
+    edit.target = target;
+
+    row.remove();
+
+    edit.session = ++frtContentState.session;
+
+    frtSetWriting(false);
+
+    frtContentUI.close.setAttribute(
+      'aria-label',
+      '게시물 수정으로 돌아가기'
+    );
+
+    frtContentUI.canvas.setAttribute(
+      'aria-label',
+      '사진과 러닝 기록 합성 미리보기'
+    );
+
+    document.getElementById(
+      'frtContentEditorTitle'
+    ).textContent =
+      '공유하기';
+
+    void frtPreparePhotoEditor(
+      record,
+      edit.session
+    );
+  };
+}
+// STEP 4-17-2 게시물 수정 화면으로 복귀
+function frtReturnToPost(edit) {
+  if (
+    !frtEditActive(edit) ||
+    !edit.target
+  ) {
+    return;
+  }
+
+  const s = frtContentState;
+  const ui = frtContentUI;
+
+  // 기존 사진 편집 동작 종료
+  frtStopContentDrag();
+
+  // 이전 사진 로딩 요청 무효화
+  edit.session = ++s.session;
+  ++s.imageRequest;
+
+  edit.target = null;
+  edit.loading = false;
+
+  s.image = null;
+  s.saving = false;
+
+  // 공유하기 화면 초기화
+  ui.photos.replaceChildren();
+  ui.input.value = '';
+
+  ui.controls.disabled = true;
+  ui.save.disabled = true;
+
+  // 게시물 수정 화면 복원
+  ui.editor.classList.add('frt-writing');
+
+  ui.canvas.inert = true;
+  ui.hint.classList.add('hidden');
+
+  ui.canvas.setAttribute(
+    'aria-label',
+    '게시물 첫 사진 미리보기'
+  );
+
+  ui.close.setAttribute(
+    'aria-label',
+    '게시물 상세로 돌아가기'
+  );
+
+  ui.publish.textContent = '수정 완료';
+
+  document.getElementById(
+    'frtContentEditorTitle'
+  ).textContent = '게시물 수정';
+
+  // 기존 사진 목록 및 미리보기 복원
+  frtRenderExisting(edit);
+
+  ui.editor.scrollTop = 0;
+
+  ui.close.focus({
+    preventScroll: true
+  });
+}
+// STEP 4-17-3 편집한 사진을 선택한 위치에 적용
+async function frtApplyPhoto(edit) {
+  const s = frtContentState;
+  const ui = frtContentUI;
+
+  // 편집 가능 상태 확인
+  if (
+    !frtEditActive(edit) ||
+    !edit.target ||
+    s.saving ||
+    edit.loading ||
+    ui.publish.disabled ||
+    !frtStatsEditingIsReady()
+  ) {
+    return;
+  }
+
+  const { target, session } = edit;
+
+  // 현재 편집 상태 확인
+  const current = () =>
+    frtEditActive(edit) &&
+    edit.session === session &&
+    edit.target === target;
+
+  s.saving = true;
+
+  frtEnableStatsEditing();
+
+  ui.status.textContent =
+    '편집한 사진을 적용하고 있어요.';
+
+  let url;
+
+  try {
+    // 이동 및 크기 조절 종료
+    frtStopContentDrag();
+
+    // 최종 편집 결과 반영
+    frtDrawContentPreview();
+
+    // 편집한 사진을 PNG 이미지로 변환
+    const blob = await new Promise(resolve =>
+      ui.canvas.toBlob(
+        resolve,
+        'image/png'
+      )
+    );
+
+    if (!current()) return;
+
+    if (!blob) {
+      throw new Error('PNG 변환 실패');
+    }
+
+    // 게시물에 사용할 사진 파일 생성
+    const file = new File(
+      [blob],
+      'FreeRunTrip-' + Date.now() + '.png',
+      {
+        type: 'image/png'
+      }
+    );
+
+    url = URL.createObjectURL(file);
+
+    const img = new Image();
+
+    img.src = url;
+
+    await img.decode();
+
+    if (!current()) return;
+
+    // 교체할 사진의 위치 확인
+    const i = edit.photos.indexOf(target);
+
+    if (i < 0) {
+      throw new Error(
+        '교체할 사진을 찾지 못했습니다.'
+      );
+    }
+
+    // STEP 4-B 재편집한 기록 사진 식별
+    const photo = {
+      kind: 'record',
+      file,
+      url
+    };
+
+    url = null;
+
+    // 기존 기록 사진 위치에 교체
+    edit.photos[i] = photo;
+
+    // 기존 미리보기 정리
+    edit.thumbs.delete(target);
+
+    if (target.file) {
+      URL.revokeObjectURL(target.url);
+    }
+
+    // 게시물 수정 화면으로 복귀
+    frtReturnToPost(edit);
+
+  } catch (error) {
+    if (current()) {
+      ui.status.textContent =
+        '사진을 적용하지 못했어요. 다른 사진으로 다시 시도해 주세요.';
+
+      console.error(error);
+    }
+
+  } finally {
+    // 사용하지 않는 임시 이미지 정리
+    if (url) {
+      URL.revokeObjectURL(url);
+    }
+
+    if (current()) {
+      s.saving = false;
+
+      frtEnableStatsEditing();
+    }
+  }
+}

@@ -13718,3 +13718,54 @@ body:has(#frtFollowDialog.frt-following-page[open]) {
   background: #fff !important;
   border-radius: 0 !important;
 }
+/* =========================================
+   STEP 4-C 게시물 수정 하단 버튼 구성
+   ========================================= */
+
+/* 기록 사진 편집 및 수정 완료 버튼 나란히 배치 */
+#frtContentEditor.frt-writing
+.frt-content-editor-actions:has(#frtEditRecordPhotoBtn) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+/* 기록 사진 편집 버튼 영역 */
+#frtContentEditor
+.frt-content-editor-actions
+div:has(> #frtEditRecordPhotoBtn) {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+/* 기록 사진 편집 버튼 */
+#frtContentEditor #frtEditRecordPhotoBtn {
+  width: 100%;
+  min-width: 0;
+  min-height: 50px;
+  padding: 12px 10px;
+
+  border: 1px solid #dce4ef;
+  border-radius: 12px;
+
+  background: #f5f7fa;
+  color: #203451;
+
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.5;
+
+  white-space: nowrap;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+/* 기록 사진 편집 버튼 터치 효과 */
+#frtContentEditor
+#frtEditRecordPhotoBtn:active:not(:disabled) {
+  background: #eaf0f6;
+}
