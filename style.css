@@ -13769,3 +13769,17 @@ div:has(> #frtEditRecordPhotoBtn) {
 #frtEditRecordPhotoBtn:active:not(:disabled) {
   background: #eaf0f6;
 }
+/* ========================================
+   STEP 8-1
+   상세 기록 빈 사진 및 메모 영역 제거
+   PC / iPhone Safari 공통
+======================================== */
+
+#detailMemory #detailRunPhoto.hidden,
+#detailMemory #detailRunMemoWrap.hidden {
+  display: none !important;
+}
+
+#detailMemory > .runtrip-moments {
+  margin-top: 0;
+}

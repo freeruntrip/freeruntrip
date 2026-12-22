@@ -99,8 +99,13 @@ function initializeFreeRunTripMapboxMainMap() {
     new mapboxgl.Map({
       container: mapboxMainContainer,
 
-      style:
-        FREERUNTRIP_MAPBOX_STYLE_URL,
+      // STEP A-22-6-8-30-15
+      // 홈피드 우선 로딩을 위한 빈 지도 스타일
+      style: {
+        version: 8,
+        sources: {},
+        layers: []
+      },
 
       center: [
         126.9780,
@@ -115,46 +120,7 @@ function initializeFreeRunTripMapboxMainMap() {
       attributionControl: true
     });
 
-  freeRunTripMapboxMainMap.on(
-  'load',
-  function () {
-    console.log(
-      'FreeRunTrip Mapbox 메인 지도 준비 완료'
-    );
 
-    syncRunTripCafeIcons(freeRunTripMapboxMainMap);
-    initializeMapboxRunningRouteLayer();
-
-    freeRunTripMapboxMainMap.once(
-  'idle',
-  function () {
-    initializeMapboxRunTripPlannedRouteLayer();
-
-    if (isRunTripFollowing) {
-  updateRunTripFollowingPlannedRoute();
-} else if (
-  latestRunTripRouteSummary &&
-  Array.isArray(
-    latestRunTripRouteSummary.coordinates
-  )
-) {
-  updateMapboxRunTripPlannedRoute(
-    latestRunTripRouteSummary.coordinates
-  );
-}
-
-    freeRunTripMapboxMainMap.once(
-      'idle',
-      function () {
-        initializeMapboxRunTripActualRouteLayer();
-
-        updateMapboxRunTripActualRoute();
-      }
-    );
-  }
-);
-  }
-);
 
   freeRunTripMapboxMainMap.on(
     'error',
@@ -170,6 +136,104 @@ function initializeFreeRunTripMapboxMainMap() {
 }
 
 initializeFreeRunTripMapboxMainMap();
+
+// STEP A-22-6-8-12
+// 홈피드 최초 로딩 우선 처리
+
+let frtMainStyleStarted = false;
+
+const frtMainStyleTimer = setTimeout(
+  frtStartMainStyle,
+  2500
+);
+
+function frtStartMainStyle() {
+  if (
+    frtMainStyleStarted ||
+    !freeRunTripMapboxMainMap
+  ) {
+    return;
+  }
+
+  const m = freeRunTripMapboxMainMap;
+
+  // STEP A-22-6-8-15
+  // 실제 지도 스타일 준비 후 경로 초기화
+  m.once(
+    'style.load',
+    frtPrepareMainRoutes
+  );
+
+  try {
+    // STEP A-22-6-8-21
+    // 최초 지도 스타일 적용 시 차이 비교 생략
+    m.setStyle(
+      FREERUNTRIP_MAPBOX_STYLE_URL,
+      { diff: false }
+    );
+
+    frtMainStyleStarted = true;
+
+    clearTimeout(frtMainStyleTimer);
+
+  } catch (error) {
+    m.off(
+      'style.load',
+      frtPrepareMainRoutes
+    );
+
+    throw error;
+  }
+}
+// STEP A-22-6-8-15
+// 실제 지도 스타일 적용 후 경로 레이어 초기화
+
+function frtPrepareMainRoutes() {
+  const m = freeRunTripMapboxMainMap;
+
+  // 지도 스타일이 완전히 준비될 때까지 대기
+  if (!m.isStyleLoaded()) {
+    m.once(
+      'idle',
+      frtPrepareMainRoutes
+    );
+
+    return;
+  }
+
+
+  // 일반 러닝 경로 초기화 및 기존 좌표 반영
+  initializeMapboxRunningRouteLayer();
+  updateMapboxRunningRoute();
+
+  // 기존 지도 아이콘 유지
+  syncRunTripCafeIcons(m);
+
+  // RunTrip 예정 경로 초기화
+  m.once('idle', function () {
+    initializeMapboxRunTripPlannedRouteLayer();
+
+    if (isRunTripFollowing) {
+      updateRunTripFollowingPlannedRoute();
+
+    } else if (
+      Array.isArray(
+        latestRunTripRouteSummary?.coordinates
+      )
+    ) {
+      updateMapboxRunTripPlannedRoute(
+        latestRunTripRouteSummary.coordinates
+      );
+    }
+
+    // RunTrip 실제 이동 경로 초기화
+    m.once('idle', function () {
+      initializeMapboxRunTripActualRouteLayer();
+
+      updateMapboxRunTripActualRoute();
+    });
+  });
+}
 
 const map = L.map('map', {
   zoomControl: false,
@@ -1184,7 +1248,10 @@ function getRunTripPhotoContextFromNotice() {
   };
 }
 
+let frtMomentVersion = 0;
+
 async function renderRunTripMomentPhotos(record) {
+  const version = ++frtMomentVersion;
   if (!detailMemory || !record) {
     return;
   }
@@ -1205,7 +1272,10 @@ async function renderRunTripMomentPhotos(record) {
   try {
     const photos = await getRunTripPhotosByIds(photoIds);
 
-    if (photos.length === 0) {
+    if (
+      version !== frtMomentVersion ||
+      photos.length === 0
+    ) {
       return;
     }
 
@@ -2036,8 +2106,9 @@ async function frtSyncAccountRecords() {
         : ''
     );
 
+    // STEP 6-7-6 동기화 완료 후 프로필 갱신 통합
     syncStep = '화면 갱신';
-    frtRenderAccountRecords();
+    frtRenderAccountRecords(true);
 
     if (hasPending) {
       frtScheduleRecordsSync();
@@ -2122,9 +2193,80 @@ function frtSetRecordsStatus(
   }
 }
 
-function frtRenderAccountRecords() {
+// STEP 6-7-6 프로필 자동 갱신 중복 방지
+let frtProfileSyncTimer = null;
+
+// STEP 6-8-2-6 게시물 상세 화면 유지
+let frtProfileWait = null;
+
+function frtRefreshProfileAfterSync(owner, epoch) {
+  // 이전 대기 작업 정리
+  frtProfileWait?.disconnect();
+  frtProfileWait = null;
+
+  // 로그인 계정 및 동기화 상태 확인
+  if (
+    !frtRecordsState.ready ||
+    frtRecordsState.owner !== owner ||
+    frtRecordsState.epoch !== epoch
+  ) {
+    return;
+  }
+
+  const grid = document.getElementById(
+    'profileRecentRuns'
+  );
+
+  if (!grid) return;
+
+  // 게시물 상세 화면을 보고 있다면 갱신 보류
+  if (
+    grid.classList.contains('frt-profile-expanded')
+  ) {
+    frtProfileWait = new MutationObserver(() => {
+      if (
+        !grid.classList.contains('frt-profile-expanded')
+      ) {
+        frtRefreshProfileAfterSync(owner, epoch);
+      }
+    });
+
+    frtProfileWait.observe(grid, {
+      attributes: true,
+      attributeFilter: ['class']
+    });
+
+    return;
+  }
+
+  // 격자 화면에서 기존 사진을 유지하며 갱신
+  renderRecordProfileFeed(true);
+}
+
+function frtRenderAccountRecords(fromSync = false) {
+  // 운동 기록 목록은 기존처럼 즉시 갱신
   renderRunRecords();
-  renderRecordProfileFeed();
+
+  if (fromSync) {
+    const { owner, epoch } = frtRecordsState;
+
+    // 이전에 예약된 프로필 갱신 취소
+    clearTimeout(frtProfileSyncTimer);
+
+    frtProfileSyncTimer = setTimeout(() => {
+      frtProfileSyncTimer = null;
+
+      // STEP 6-8-2-6 상세 화면 유지 및 갱신 보류
+      frtRefreshProfileAfterSync(owner, epoch);
+
+    }, 450);
+
+  } else {
+    // 직접 요청 및 계정 전환은 즉시 처리
+    renderRecordProfileFeed();
+  }
+
+  // 월간 리포트 기존 방식 유지
   renderMonthlyReport();
 
   frtSetRecordsStatus(
@@ -5115,9 +5257,6 @@ function initializeMapboxDetailMap() {
   mapboxDetailMap.on(
     'load',
     function () {
-      console.log(
-        'FreeRunTrip Mapbox 기록 상세 지도 준비 완료'
-      );
 
       initializeMapboxDetailRouteLayers();
     }
@@ -5301,39 +5440,6 @@ function updateMapboxDetailRoutes(
     convertDetailSegmentsToMapbox(
       routeData.actualSegments
     );
-      console.log(
-    'Mapbox 상세 경로 확인:',
-    {
-      activityType:
-        routeData.isRunTrip
-          ? 'runtrip'
-          : 'running',
-
-      actualSegmentCount:
-        actualSegments.length,
-
-      actualPointCount:
-        actualSegments.reduce(
-          function (sum, segment) {
-            return sum + segment.length;
-          },
-          0
-        ),
-
-      plannedSegmentCount:
-        plannedSegments.length,
-
-      actualLayerExists:
-        Boolean(
-          mapboxDetailMap.getLayer(
-            MAPBOX_DETAIL_ACTUAL_ROUTE_LAYER_ID
-          )
-        ),
-
-      actualSourceExists:
-        Boolean(actualSource)
-    }
-  );
 
   if (plannedSource) {
     plannedSource.setData({
@@ -6524,6 +6630,8 @@ if (isRunTrip) {
     if (isRunTrip) {
       renderRunTripMomentPhotos(record);
     } else {
+      frtMomentVersion++;
+
       const oldMoments = detailMemory.querySelector('.runtrip-moments');
       if (oldMoments) {
         oldMoments.remove();
@@ -6536,7 +6644,7 @@ if (isRunTrip) {
     const hasMemo =
       Boolean(record.memo);
 
-    if (hasPhoto || hasMemo) {
+    if (!isRunTrip && (hasPhoto || hasMemo)) {
       detailMemory.classList.remove(
         'hidden'
       );
@@ -6581,7 +6689,15 @@ if (isRunTrip) {
         'src'
       );
 
+      detailRunPhoto.classList.add(
+        'hidden'
+      );
+
       detailRunMemo.textContent = '';
+
+      detailRunMemoWrap.classList.add(
+        'hidden'
+      );
     }
 
     selectedDetailRecord =
@@ -6719,7 +6835,15 @@ recordsFilterTabs.forEach(function (tab) {
     }
   );
 });
-function renderRecordProfileFeed() {
+function renderRecordProfileFeed(fromSync = false) {
+  // STEP 6-8-2-6 보류 중인 프로필 갱신 정리
+  frtProfileWait?.disconnect();
+  frtProfileWait = null;
+
+  // STEP 6-7-6 직접 갱신 시 예약된 중복 요청 취소
+  clearTimeout(frtProfileSyncTimer);
+  frtProfileSyncTimer = null;
+
   const profileTotalDistanceHero = document.getElementById('profileTotalDistanceHero');
   const profileRunCountHero = document.getElementById('profileRunCountHero');
   const profileTotalDistance = document.getElementById('profileTotalDistance');
@@ -6764,13 +6888,28 @@ function renderRecordProfileFeed() {
     return;
   }
 
+  // STEP 6-8-2-7 자동 갱신 시 기존 사진 유지
+  const keepGrid =
+    fromSync === true &&
+    frtRecordsState.ready &&
+    !!frtRecordsState.owner &&
+    frtRecordsState.owner !== 'guest' &&
+    typeof window.frtCompleteOwnGrid === 'function' &&
+    !!profileRecentRuns.querySelector(
+      'img.recent-run-photo'
+    );
+
   // STEP 6-5-13-3 내 프로필 서버 게시물 연결
   window.frtCompleteOwnGrid?.(
     profileRecentRuns,
     frtRecordsState.owner,
     frtRecordsState.epoch,
-    publishedRecords
+    publishedRecords,
+    keepGrid
   );
+
+  // 기존 사진이 있으면 서버 조회 완료까지 유지
+  if (keepGrid) return;
 
   if (publishedRecords.length === 0) {
     profileRecentRuns.innerHTML = `
@@ -11799,6 +11938,12 @@ function buildMapboxRunTripRouteDisplayData(
   };
 }
 function initializeMapboxRunTripPlannedRouteLayer() {
+  // STEP A-22-6-8-30-17
+  // 빈 지도 스타일에서 예정 경로와 화살표 생성 방지
+  if (!frtMainStyleStarted) {
+    return;
+  }
+
   if (!freeRunTripMapboxMainMap) {
     return;
   }
@@ -21507,10 +21652,6 @@ function initializeRunTripSearchMap() {
   function () {
     freeRunTripMapboxSearchMap.resize();
 
-    console.log(
-      'FreeRunTrip 장소 검색 지도 준비 완료'
-    );
-
    syncRunTripCafeIcons(freeRunTripMapboxSearchMap);
 
    // 검색 지도 최초 로딩 시 기존 위치마커 표시
@@ -23998,6 +24139,10 @@ isRunTripRoutePreviewLoading = false;
 }
 
 function openRunTripPanel() {
+  // STEP A-22-6-8-12
+  // RunTrip 진입 시 지도 스타일 즉시 로딩
+  frtStartMainStyle();
+
   map.getContainer().style.display = 'none';
 
 const mapboxMainContainer =
@@ -25458,6 +25603,10 @@ function openAppPage(pageName) {
   }
 
   if (pageName === 'running') {
+  // STEP A-22-6-8-12
+  // 러닝 진입 시 지도 스타일 즉시 로딩
+  frtStartMainStyle();
+
   /* RunTrip에서 사용한 예정 경로·마커가
      일반 러닝 지도에 남지 않도록 탭 진입 시 정리한다. */
   clearRunTripVisualState();
@@ -25583,6 +25732,10 @@ function initializeAppWithRunTripRecovery() {
     openAppPage('home');
     return;
   }
+
+  // STEP A-22-6-8-12
+  // 진행 중인 RunTrip 기록이 있으면 지도 즉시 로딩
+  frtStartMainStyle();
 
   const shouldResume =
     window.confirm(
@@ -26073,10 +26226,15 @@ openAppPage('home');
 
     const userId = user.id;
 
+    // STEP 6-8-2-10-7-A-3
+    // 자동 로그인 확인 시 현재 화면 유지
+    // 사용자가 계정 화면을 직접 열었을 때만 표시
     showView(
       'loading',
       '계정 확인 중',
-      '아이디를 확인하고 있어요.'
+      '아이디를 확인하고 있어요.',
+      false,
+      openAccount || dialog.hasAttribute('open')
     );
 
     try {
@@ -29983,6 +30141,59 @@ function frtSetWriting(writing) {
   close.focus({
     preventScroll: true
   });
+}
+// STEP 6-4-1 게시 정보 변경 여부 확인
+function frtPostStamp(record) {
+  return JSON.stringify([
+    record?.publishedContentPhotoId,
+    record?.publishedCaption,
+    record?.publishedAt
+  ]);
+}
+
+// STEP 6-4-1 운동 기록을 유지하고 게시 정보만 제거
+async function frtClearPublishedRecord(owner, epoch, recordId, stamp) {
+  const current = () =>
+    frtRecordsState.ready &&
+    frtRecordsState.owner === owner &&
+    frtRecordsState.epoch === epoch;
+
+  if (!owner || owner === 'guest' || recordId == null || !current()) {
+    return false;
+  }
+
+  const matches = row => String(row.id) === String(recordId);
+
+  const result = await frtSaveRecordChange(owner, epoch, records => {
+    const item = records.find(matches);
+
+    if (!item) return records;
+
+    // 삭제 처리 중 새로운 게시 정보가 저장된 경우 보호
+    if (frtPostStamp(item) !== stamp) {
+      throw new Error('기기에 저장된 게시 정보가 변경됐어요.');
+    }
+
+    delete item.publishedContentPhotoId;
+    delete item.publishedCaption;
+    delete item.publishedAt;
+
+    return records;
+  });
+
+  if (!result.success) {
+    throw result.error || new Error('게시 정보 정리 실패');
+  }
+
+  if (!result.current || !current()) return false;
+
+  runRecords = result.records;
+
+  if (selectedDetailRecord && matches(selectedDetailRecord)) {
+    selectedDetailRecord = runRecords.find(matches) || null;
+  }
+
+  return true;
 }
 // STEP 6-5-31-6-9 게시 기록 공통 저장 함수
 async function frtSavePublishedRecord(

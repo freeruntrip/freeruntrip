@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 
   <title>Running App</title>
+  <link
+  rel="icon"
+  type="image/webp"
+  href="frt-opening/frt-opening-logo.webp"
+/>
+
 
  <link
   rel="stylesheet"
@@ -16,6 +22,7 @@
   rel="stylesheet"
 />
 
+<link rel="preconnect" href="https://ypabpaammfsygfeulyoe.supabase.co" crossorigin>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link
@@ -24,7 +31,6 @@
 >
 <link rel="stylesheet" href="style.css" />
 
-<link rel="preload" as="image" href="frt-opening/frt-opening-logo.webp" />
 <link rel="stylesheet" href="frt-opening/frt-opening.css" />
 </head>
 
@@ -619,9 +625,6 @@
     <strong>사진 기록 남기기</strong>
   </button>
 
-  <p>
-    촬영한 사진을 이 기록과 함께 남길 수 있어요.
-  </p>
 </section>
 
 <input
@@ -1386,6 +1389,101 @@
   </button>
 </nav>
 
+<!-- STEP A-22-6-8-30-6 Supabase 초기화 앞당기기 -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="supabase-client.js"></script>
+
+<!-- 홈피드 최초 공개 게시물 목록 조기 조회 -->
+<script>
+(() => {
+  const client = window.freeRunTripSupabase;
+
+  // 인증 복귀 및 특수 URL에서는 기존 처리 유지
+  if (
+    !client ||
+    window.freeRunTripAuthReturn?.kind ||
+    location.search ||
+    location.hash
+  ) return;
+
+  // 운동 복구 기록이 있으면 기존 조회 방식 유지
+  try {
+    if (
+      Object.keys(localStorage).some(key =>
+        key.startsWith('freeRunTripActiveRunTripV1:')
+      )
+    ) return;
+  } catch {
+    return;
+  }
+
+  const started = performance.now();
+
+  const early = client.auth.getSession()
+    .then(async ({ data, error }) => {
+      const id = data?.session?.user?.id;
+
+      if (
+        error ||
+        !id ||
+        performance.now() - started > 5000
+      ) return null;
+
+      const result = await client
+        .from('frt_social_posts')
+        .select('id,user_id,image_path,extra_image_paths,feed_source_paths,caption,created_at')
+        .eq('visibility', 'public')
+        .order('created_at', { ascending: false })
+        .order('id')
+        .limit(60);
+
+      return result.error
+        ? null
+        : { id, result };
+
+    })
+    .catch(() => null);
+
+  // STEP A-22-6-8-30-26
+  // 진행 중인 최초 조회의 중복 요청 방지
+  let expiresAt = Infinity;
+
+  const takeInitialFeed = async (id, scope) => {
+    delete window.frtTakeInitialFeed;
+
+    if (
+      scope !== 'recommended' ||
+      performance.now() >= expiresAt
+    ) return null;
+
+    const hit = await early;
+
+    if (!hit || hit.id !== id) return null;
+
+    return hit.result;
+  };
+
+  window.frtTakeInitialFeed = takeInitialFeed;
+
+  // 조회 완료 시점부터 5초간 결과 유지
+  early.then(hit => {
+    if (window.frtTakeInitialFeed !== takeInitialFeed) return;
+
+    if (!hit) {
+      delete window.frtTakeInitialFeed;
+      return;
+    }
+
+    expiresAt = performance.now() + 5000;
+
+    setTimeout(() => {
+      if (window.frtTakeInitialFeed === takeInitialFeed) {
+        delete window.frtTakeInitialFeed;
+      }
+    }, 5000);
+  });
+})();
+</script>
 <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
 <!-- FreeRunTrip 가입 안내·계정 설정 -->
 <section
@@ -1754,8 +1852,6 @@
 </section>
 <script src="https://api.mapbox.com/mapbox-gl-js/v3.25.0/mapbox-gl.js"></script>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="supabase-client.js"></script>
 <!-- 기록과 사진 합성 편집 화면 -->
 <section
   id="frtContentEditor"
