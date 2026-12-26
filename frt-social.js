@@ -18,7 +18,10 @@
     }
 
     const entry = {
-      until: now + 10 * 60 * 1000,
+      // STEP 5-7-2-E-2-D-4-D
+      // 사진 주소 50분 재사용
+      // 서버 주소 유효시간 60분 중 10분 여유 확보
+      until: now + 50 * 60 * 1000,
 
       request: Promise.resolve()
         .then(() => bucket.createSignedUrl(path, 3600))
@@ -58,8 +61,477 @@
     // STEP 6-8-2-1 고품질 프로필 썸네일 생성
   const frtThumbStates = new WeakMap();
   const frtThumbCache = new Map();
+    // STEP 5-7-2-A 프로필 전용 IndexedDB 저장소
+  const FRT_PROFILE_THUMB_DB =
+    'FreeRunTripProfileThumbsV1';
 
+  const FRT_PROFILE_THUMB_STORE = 'thumbnails';
+
+    // STEP 5-7-2-D 내 프로필 캐시 계정 관리
+  let frtProfileThumbOwner = null;
+
+  function frtSwitchProfileThumbOwner(nextOwner) {
+    const previous = frtProfileThumbOwner;
+
+    frtProfileThumbOwner = nextOwner;
+
+    // 최초 실행 또는 동일 계정이면 기존 캐시 유지
+    if (
+      !previous ||
+      previous === nextOwner ||
+      previous === 'guest'
+    ) {
+      return;
+    }
+
+    try {
+      // 이전 계정의 프로필 전용 임시 저장소만 정리
+      const request = window.indexedDB?.deleteDatabase(
+        FRT_PROFILE_THUMB_DB + ':' + previous
+      );
+
+      if (!request) return;
+
+      request.onblocked = () => {
+        console.warn(
+          '이전 계정의 프로필 캐시 정리 대기 중'
+        );
+      };
+
+      request.onerror = () => {
+        console.warn(
+          '이전 계정의 프로필 캐시 정리 실패'
+        );
+      };
+
+    } catch {
+      console.warn(
+        '프로필 캐시 저장소에 접근할 수 없어요.'
+      );
+    }
+  }
+  function frtOpenProfileThumbDB(owner) {
+    return new Promise(resolve => {
+      if (
+        typeof owner !== 'string' ||
+        !owner.trim() ||
+        owner === 'guest'
+      ) {
+        resolve(null);
+        return;
+      }
+
+      let settled = false;
+      let request;
+
+      // 저장소가 응답하지 않아도 기존 화면 동작 유지
+      const timer = setTimeout(() => {
+        finish(null);
+      }, 1500);
+
+      function finish(db) {
+        if (settled) {
+          if (db) db.close();
+          return;
+        }
+
+        settled = true;
+        clearTimeout(timer);
+        resolve(db);
+      }
+
+      try {
+        if (!window.indexedDB) {
+          finish(null);
+          return;
+        }
+
+        // 사용자 계정별 저장 공간 분리
+        request = window.indexedDB.open(
+          FRT_PROFILE_THUMB_DB + ':' + owner,
+          1
+        );
+
+        request.onupgradeneeded = () => {
+          const db = request.result;
+
+          if (
+            !db.objectStoreNames.contains(
+              FRT_PROFILE_THUMB_STORE
+            )
+          ) {
+            const store = db.createObjectStore(
+              FRT_PROFILE_THUMB_STORE,
+              {
+                keyPath: 'path'
+              }
+            );
+
+            // 오래된 썸네일 정리용
+            store.createIndex(
+              'lastUsedAt',
+              'lastUsedAt',
+              {
+                unique: false
+              }
+            );
+          }
+        };
+
+        request.onsuccess = () => {
+          const db = request.result;
+
+          // 향후 저장소 버전 변경 대응
+          db.onversionchange = () => {
+            db.close();
+          };
+
+          finish(db);
+        };
+
+        request.onerror = () => {
+          finish(null);
+        };
+
+        request.onblocked = () => {
+          finish(null);
+        };
+
+      } catch {
+        // 저장소 사용 불가 시 기존 방식 유지
+        finish(null);
+      }
+    });
+  }
+
+    // STEP 5-7-2-B 내 프로필 썸네일 저장·조회·삭제
+  async function frtProfileThumbTask(
+    owner,
+    path,
+    action,
+    blob
+  ) {
+    // 계정 및 사진 경로 확인
+    if (
+      owner !== frtProfileThumbOwner ||
+      !owner ||
+      owner === 'guest' ||
+      typeof path !== 'string' ||
+      !path.startsWith(owner + '/') ||
+      !['get', 'put', 'delete'].includes(action)
+    ) {
+      return null;
+    }
+
+    // 정상적인 WebP 썸네일만 저장
+    if (
+      action === 'put' && (
+        !(blob instanceof Blob) ||
+        blob.type !== 'image/webp' ||
+        !blob.size
+      )
+    ) {
+      return null;
+    }
+
+    // 현재 계정 상태 보관
+    const epoch = reactionAccountEpoch;
+
+    const db = await frtOpenProfileThumbDB(owner);
+
+    if (!db) return null;
+
+    try {
+      // 저장소를 여는 동안 계정이 변경된 경우 중단
+      if (epoch !== reactionAccountEpoch) {
+        return null;
+      }
+
+      return await new Promise(resolve => {
+        const tx = db.transaction(
+          FRT_PROFILE_THUMB_STORE,
+          'readwrite'
+        );
+
+        const store = tx.objectStore(
+          FRT_PROFILE_THUMB_STORE
+        );
+
+        let result = null;
+
+        // 저장소 작업 실패 시 기존 화면 동작 유지
+        tx.onabort = () => resolve(null);
+
+        // 작업이 완전히 종료된 후 결과 반환
+        tx.oncomplete = () => {
+          resolve(
+            epoch === reactionAccountEpoch
+              ? result
+              : null
+          );
+        };
+
+        // STEP 5-7-2-C 저장 및 삭제 시 용량 관리
+        if (action === 'put' || action === 'delete') {
+          const limit = 100 * 1024 * 1024;
+          const meta = '__totalBytes';
+          const writing = action === 'put';
+          const size = writing ? blob.size : 0;
+
+          // 단일 사진이 전체 제한을 넘으면 저장 생략
+          if (size > limit) return;
+
+          // 사진과 전체 사용 용량을 함께 저장
+          function save(total) {
+            if (epoch !== reactionAccountEpoch) {
+              tx.abort();
+              return;
+            }
+
+            if (writing) {
+              store.put({
+                path,
+                blob,
+                size,
+                lastUsedAt: Date.now()
+              });
+            }
+
+            store.put({
+              path: meta,
+              total
+            });
+
+            result = true;
+          }
+
+          // 기존 사진 교체 및 삭제 용량 반영
+          function apply(total) {
+            const old = store.get(path);
+
+            old.onsuccess = () => {
+              // 교체할 사진의 기존 용량 제외
+              total += size - (old.result?.size || 0);
+
+              store.delete(path);
+
+              // 100MB 이내라면 바로 저장
+              if (total <= limit) {
+                save(total);
+                return;
+              }
+
+              // 가장 오래 사용하지 않은 썸네일부터 정리
+              const cursor = store
+                .index('lastUsedAt')
+                .openCursor();
+
+              cursor.onsuccess = () => {
+                const item = cursor.result;
+
+                // 용량 계산에 문제가 있으면 작업 취소
+                if (!item) {
+                  tx.abort();
+                  return;
+                }
+
+                // 임시 썸네일 용량 차감
+                total -= item.value.size;
+
+                // 프로필 전용 임시 썸네일만 삭제
+                item.delete();
+
+                if (total <= limit) {
+                  save(total);
+                } else {
+                  item.continue();
+                }
+              };
+            };
+          }
+
+          // 저장된 전체 용량 조회
+          const usage = store.get(meta);
+
+          usage.onsuccess = () => {
+            if (
+              Number.isSafeInteger(
+                usage.result?.total
+              )
+            ) {
+              apply(usage.result.total);
+              return;
+            }
+
+            // 합계가 없을 때만 기존 썸네일 용량 집계
+            let total = 0;
+
+            const scan = store
+              .index('lastUsedAt')
+              .openCursor();
+
+            scan.onsuccess = () => {
+              const item = scan.result;
+
+              if (!item) {
+                apply(total);
+                return;
+              }
+
+              total += item.value.size;
+              item.continue();
+            };
+          };
+
+          return;
+        }
+
+        // 기존 썸네일 조회
+        const request = store.get(path);
+
+        request.onsuccess = () => {
+          const row = request.result;
+
+          if (
+            !row ||
+            epoch !== reactionAccountEpoch
+          ) {
+            return;
+          }
+
+          // 저장된 이미지 데이터 확인
+          if (
+            !(row.blob instanceof Blob) ||
+            row.blob.type !== 'image/webp' ||
+            !row.blob.size
+          ) {
+            return;
+          }
+
+          result = row.blob;
+
+          const now = Date.now();
+
+          // 불필요한 반복 쓰기 방지
+          // 마지막 사용 시간은 1분 간격으로 갱신
+          if (now - row.lastUsedAt >= 60000) {
+            store.put({
+              ...row,
+              lastUsedAt: now
+            });
+          }
+        };
+      });
+
+    } catch {
+      // 저장소 오류 발생 시 기존 방식 유지
+      return null;
+
+    } finally {
+      // 저장소 연결 해제
+      db.close();
+    }
+  }
   // 썸네일 임시 캐시
+    // STEP 5-7-3-C-3-1
+  // 프로필 진입 전 기기 저장 썸네일 사전 준비
+  function frtWarmOwnThumbs(owner) {
+    if (!owner || owner === 'guest') return;
+
+    const epoch = reactionAccountEpoch;
+
+    const active = () =>
+      owner === frtProfileThumbOwner &&
+      epoch === reactionAccountEpoch;
+
+    // 홈피드 초기 로딩과의 경합 완화
+    setTimeout(async () => {
+      if (!active()) return;
+
+      const db = await frtOpenProfileThumbDB(owner);
+
+      if (!db) return;
+
+      try {
+        if (!active()) return;
+
+        // 사전 준비는 읽기 전용으로 실행
+        const tx = db.transaction(
+          FRT_PROFILE_THUMB_STORE,
+          'readonly'
+        );
+
+        const request = tx
+          .objectStore(FRT_PROFILE_THUMB_STORE)
+          .index('lastUsedAt')
+          .openCursor(null, 'prev');
+
+        let count = 0;
+
+        request.onsuccess = () => {
+          const cursor = request.result;
+
+          if (!cursor || !active()) return;
+
+          const { path, blob } = cursor.value;
+
+          // 최근 사용한 사진 최대 6장만 확인
+          if (++count < ownFirstBatch) {
+            cursor.continue();
+          }
+
+          // 현재 계정의 정상적인 WebP 사진만 사용
+          if (
+            typeof path !== 'string' ||
+            !path.startsWith(owner + '/') ||
+            !(blob instanceof Blob) ||
+            !blob.size ||
+            blob.type !== 'image/webp'
+          ) {
+            return;
+          }
+
+          const key = JSON.stringify([
+            owner,
+            path
+          ]);
+
+          // 이미 준비된 사진은 중복 처리하지 않음
+          if (frtThumbCache.has(key)) return;
+
+          const reader = new FileReader();
+
+          reader.onload = () => {
+            if (
+              !active() ||
+              !reader.result ||
+              frtThumbCache.has(key)
+            ) {
+              return;
+            }
+
+            // 기존 메모리 썸네일 캐시 재사용
+            frtRememberThumb(
+              key,
+              reader.result
+            );
+
+          };
+
+          reader.readAsDataURL(blob);
+        };
+
+      } catch (error) {
+        console.warn(
+          '썸네일 사전 준비 생략',
+          error
+        );
+
+      } finally {
+        db.close();
+      }
+    }, 1200);
+  }
   function frtRememberThumb(key, src) {
     frtThumbCache.set(key, {
       src,
@@ -133,7 +605,7 @@
   }
 
     // STEP 6-8-2-2 프로필 썸네일 및 원본 전환
-  function frtShowProfilePhoto(image, expanded) {
+  async function frtShowProfilePhoto(image, expanded) {
     const state = frtThumbStates.get(image);
 
     if (!state || state.epoch !== reactionAccountEpoch) {
@@ -143,10 +615,135 @@
     state.expanded = expanded;
 
     const thumb = !expanded && state.thumb;
-    const src = thumb || state.original;
 
+    // STEP 5-7-2-E-2-A 필요한 순간 원본 주소 요청
+    if (
+      !thumb &&
+      !state.original &&
+      state.deferredCover
+    ) {
+      // 동일한 원본 주소 중복 요청 방지
+      if (state.loadingOriginal) return;
+
+      const { owner, path } = state.deferredCover;
+
+      // 현재 로그인 계정 확인
+      if (owner !== frtProfileThumbOwner) return;
+
+      state.loadingOriginal = true;
+
+      void frtCoverUrl(owner, path).then(result => {
+        state.loadingOriginal = false;
+
+        // 요청 도중 계정 및 사진 상태 변경 확인
+        if (
+          state.epoch !== reactionAccountEpoch ||
+          owner !== frtProfileThumbOwner ||
+          frtThumbStates.get(image) !== state
+        ) {
+          return;
+        }
+
+        const url = result?.data?.signedUrl;
+
+        // 주소 발급 실패 시 기존 썸네일 유지
+        if (!url) {
+          if (!state.thumb) {
+            image.dispatchEvent(
+              new Event('error')
+            );
+          }
+
+          return;
+        }
+
+        // 원본 사진 주소 보관
+        state.original = url;
+
+        // 현재 화면 상태에 맞춰 사진 표시
+        frtShowProfilePhoto(
+          image,
+          state.expanded
+        );
+      });
+
+      return;
+    }
+
+    const src = thumb || state.original;
+        // STEP 5-7-2-E-2-D-1-C
+    // 원본 준비 완료까지 기존 사진 유지
+    if (
+      expanded &&
+      state.thumb &&
+      state.deferredCover &&
+      src &&
+      image.getAttribute('src') !== src
+    ) {
+      const { owner, path } = state.deferredCover;
+
+      // 중복 준비 및 계정 변경 방지
+      if (
+        owner !== frtProfileThumbOwner ||
+        state.preparing
+      ) {
+        return;
+      }
+
+      const current = () =>
+        state.epoch === reactionAccountEpoch &&
+        owner === frtProfileThumbOwner &&
+        frtThumbStates.get(image) === state &&
+        state.original === src;
+
+      state.preparing = true;
+
+      try {
+        // 화면에 표시하지 않고 원본 준비
+        const probe = new Image();
+
+        if (image.crossOrigin !== null) {
+          probe.crossOrigin = image.crossOrigin;
+        }
+
+        probe.src = src;
+
+        // 이미지 디코딩 완료까지 대기
+        await probe.decode();
+
+      } catch {
+        // 준비 실패 시 기존 경량 사진 유지
+        if (current()) {
+          state.original = null;
+
+          frtCoverCache.delete(
+            JSON.stringify([owner, path])
+          );
+        }
+
+        return;
+
+      } finally {
+        state.preparing = false;
+      }
+
+      // 준비 중 화면을 벗어났다면 교체하지 않음
+      if (
+        !current() ||
+        !state.expanded ||
+        !image.isConnected
+      ) {
+        return;
+      }
+    }
+
+    // STEP 5-6-3 이미지 사용 형식 구분
     image.dataset.frtResolution = thumb
-      ? 'webp-800-q95'
+      ? (
+          thumb.startsWith('data:')
+            ? 'webp-800-q95'
+            : 'feed-webp'
+        )
       : 'original';
 
     if (image.getAttribute('src') !== src) {
@@ -154,8 +751,14 @@
     }
   }
 
-  // 프로필 대표 사진 연결
-  function frtBindGridPhoto(image, original, viewer, path) {
+  // STEP 5-6-3 프로필 경량 WebP 이미지 우선 연결
+  function frtBindGridPhoto(
+    image,
+    original,
+    viewer,
+    path,
+    preview = null
+  ) {
     const key = JSON.stringify([viewer, path]);
     const cached = frtThumbCache.get(key);
 
@@ -165,7 +768,7 @@
       expanded: false,
       thumb: cached?.until > Date.now()
         ? cached.src
-        : null
+        : preview
     };
 
     frtThumbStates.set(image, state);
@@ -231,14 +834,416 @@
     frtShowProfilePhoto(image, false);
   }
 
-  // 프로필 격자 및 상세 화면 일괄 전환
-  function frtSetGridMode(grid, expanded) {
-    grid.querySelectorAll(
-      'img.recent-run-photo'
-    ).forEach(image => {
-      frtShowProfilePhoto(image, expanded);
-    });
+      // STEP 5-7-2-E-2-B 내 프로필 사진은 캐시부터 확인
+  async function frtBindOwnThumb(
+    image,
+    owner,
+    post,
+    order,
+    valid
+  ) {
+    const path = post.image_path;
+    const epoch = reactionAccountEpoch;
+
+    const current = () =>
+      owner === frtProfileThumbOwner &&
+      epoch === reactionAccountEpoch;
+
+    const key = JSON.stringify([owner, path]);
+
+    const useCache =
+      order < ownFirstBatch && current();
+
+    if (useCache) {
+      // 1순위 메모리 캐시 확인
+      const memory = frtThumbCache.get(key);
+
+      let thumb =
+        memory?.until > Date.now()
+          ? memory.src
+          : null;
+
+      if (!thumb) {
+        // 2순위 IndexedDB 저장 사진 확인
+        const read = async () => {
+          const blob = await frtProfileThumbTask(
+            owner,
+            path,
+            'get'
+          );
+
+          if (!blob || !current()) return null;
+
+          return new Promise(resolve => {
+            const reader = new FileReader();
+
+            reader.onload = () =>
+              resolve(reader.result);
+
+            reader.onerror =
+              reader.onabort = () => resolve(null);
+
+            reader.readAsDataURL(blob);
+          });
+        };
+
+        // 기기 저장 사진을 최대 250ms까지 기다림
+        const thumbTimeout = 250;
+        let timer;
+
+        const reading = read().catch(() => null);
+
+        thumb = await Promise.race([
+          reading,
+          new Promise(resolve => {
+            timer = setTimeout(() => resolve(null), thumbTimeout);
+          })
+        ]);
+
+        clearTimeout(timer);
+
+        if (!current() || !valid()) return;
+
+        if (thumb) {
+          frtRememberThumb(key, thumb);
+
+          image.dataset.frtCache = 'indexeddb';
+        }
+
+      } else {
+        image.dataset.frtCache = 'memory';
+
+      }
+
+      // 기기에 저장된 사진이 있으면 즉시 사용
+      if (thumb) {
+        const state = {
+          epoch,
+          thumb,
+          expanded: false,
+          original: null,
+
+          // 상세 화면 진입 시 원본 주소 요청
+          deferredCover: {
+            owner,
+            path
+          }
+        };
+
+        frtThumbStates.set(image, state);
+
+        // 저장된 사진 또는 원본 로딩 실패 대응
+        image.addEventListener('error', event => {
+          if (
+            !current() ||
+            frtThumbStates.get(image) !== state
+          ) {
+            return;
+          }
+
+          if (
+            state.thumb &&
+            image.getAttribute('src') === state.thumb
+          ) {
+            event.stopImmediatePropagation();
+
+            // 손상된 임시 썸네일 정리
+            frtThumbCache.delete(key);
+
+            delete image.dataset.frtCache;
+
+            state.thumb = null;
+
+            void frtProfileThumbTask(
+              owner,
+              path,
+              'delete'
+            );
+
+            // 원본 사진으로 복구 시도
+            frtShowProfilePhoto(
+              image,
+              state.expanded
+            );
+
+          } else if (state.original) {
+            frtCoverCache.delete(key);
+
+            state.original = null;
+
+            if (state.thumb) {
+              image.src = state.thumb;
+            }
+          }
+        }, true);
+
+        // 서버 사진 주소 요청 없이 격자 표시
+        frtShowProfilePhoto(image, false);
+
+        return;
+      }
+    }
+
+    const [first] = frtFeedCandidates(
+      post,
+      path
+    );
+
+    const [full, small] = await Promise.all([
+      frtCoverUrl(owner, path),
+
+      first !== path
+        ? frtCoverUrl(owner, first)
+        : null
+    ]);
+
+    if (
+      !valid() ||
+      epoch !== reactionAccountEpoch
+    ) {
+      return;
+    }
+
+    const original = checked(full)?.signedUrl;
+
+    if (!original) {
+      throw new Error('이미지 주소 없음');
+    }
+
+    const preview =
+      small?.data?.signedUrl || null;
+
+    if (useCache) {
+      // 저장된 썸네일이 없으면 기존 사진 활용
+      image.crossOrigin = 'anonymous';
+
+      image.addEventListener('load', () => {
+        const save = async () => {
+          if (
+            !current() ||
+            !image.complete ||
+            !image.naturalWidth
+          ) {
+            return;
+          }
+
+          const state = frtThumbStates.get(image);
+
+          if (!state || state.expanded) return;
+
+          // 기존 썸네일 재사용 또는 신규 생성
+          const src =
+            state.thumb?.startsWith(
+              'data:image/webp;base64,'
+            )
+              ? state.thumb
+              : frtEncodeThumb(image);
+
+          if (!src || !current()) return;
+
+          // 로컬 이미지 데이터를 Blob으로 변환
+          const blob = await (
+            await fetch(src)
+          ).blob();
+
+          if (!current()) return;
+
+          // 메모리 및 IndexedDB에 저장
+          frtRememberThumb(key, src);
+
+          await frtProfileThumbTask(
+            owner,
+            path,
+            'put',
+            blob
+          );
+        };
+
+        // 화면 표시를 방해하지 않도록 유휴 시간 활용
+        const run = () => {
+          void save().catch(() => {});
+        };
+
+        if (window.requestIdleCallback) {
+          window.requestIdleCallback(run, {
+            timeout: 2000
+          });
+        } else {
+          setTimeout(run, 100);
+        }
+      }, {
+        once: true
+      });
+    }
+
+    // 기존 프로필 사진 표시 및 원본 전환 유지
+    frtBindGridPhoto(
+      image,
+      original,
+      owner,
+      path,
+      preview
+    );
   }
+  // STEP 5-7-2-E-2-D-1 내 프로필 원본 사진 요청 제한
+  const frtDetailWatch = new WeakMap();
+  const frtCurrentCover = new WeakMap();
+
+  function frtSetGridMode(grid, expanded, card) {
+    // 이전 화면의 사진 관찰 종료
+    frtDetailWatch.get(grid)?.disconnect();
+
+    frtDetailWatch.delete(grid);
+    frtCurrentCover.delete(grid);
+
+    const images = grid.querySelectorAll(
+      'img.recent-run-photo'
+    );
+
+    // 격자 복귀 및 타인 프로필은 기존 동작 유지
+    if (
+      !expanded ||
+      grid.id !== 'profileRecentRuns' ||
+      !card
+    ) {
+      images.forEach(img =>
+        frtShowProfilePhoto(img, expanded)
+      );
+
+      return;
+    }
+
+    // 선택한 게시물의 대표 사진만 우선 원본 요청
+    const selected = card.querySelector(
+      'img.recent-run-photo'
+    );
+
+    if (selected) {
+      frtCurrentCover.set(grid, selected);
+      frtShowProfilePhoto(selected, true);
+    }
+
+    // STEP 5-7-2-E-2-D-2 세로 이동 후 대표 사진 한 장만 전환
+    const control = new AbortController();
+    const options = {
+      capture: true, passive: true, signal: control.signal
+    };
+    let timer;
+    let until = 0;
+    const positions = new Map();
+
+    frtDetailWatch.set(grid, {
+      disconnect() {
+        control.abort();
+        clearTimeout(timer);
+      }
+    });
+
+    function arm() {
+      until = performance.now() + 800;
+      for (let p = grid; p; p = p.parentElement) {
+        positions.set(p, p.scrollTop);
+      }
+    }
+
+    window.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse') return;
+      const p = e.target;
+      if (e.clientX >= document.documentElement.clientWidth ||
+          (p instanceof HTMLElement && p.contains(grid) &&
+           e.clientX >= p.getBoundingClientRect().left + p.clientLeft + p.clientWidth)) arm();
+    }, options);
+
+    window.addEventListener('wheel', e => {
+      if (!e.ctrlKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) arm();
+    }, options);
+
+    let start;
+    window.addEventListener('touchstart', e => {
+      start = e.touches[0];
+    }, options);
+    window.addEventListener('touchmove', e => {
+      if (!start || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (Math.abs(t.clientY - start.clientY) >
+          Math.abs(t.clientX - start.clientX)) arm();
+    }, options);
+
+    window.addEventListener('keydown', e => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown',
+           'Home', 'End', ' '].includes(e.key)) arm();
+    }, options);
+
+    window.addEventListener('scroll', e => {
+      const p = e.target === document ? document.scrollingElement : e.target;
+      if (performance.now() > until || !positions.has(p) ||
+          positions.get(p) === p.scrollTop) return;
+      positions.set(p, p.scrollTop);
+      until = performance.now() + 350;
+      clearTimeout(timer);
+            timer = setTimeout(() => showCurrent(p), 120);
+    }, options);
+
+    // STEP 5-7-2-E-2-D-2-K
+    // 실제 스크롤 영역 기준으로 사진 노출 범위 계산
+    function showCurrent(scroller) {
+      if (
+        !grid.isConnected ||
+        document.hidden ||
+        !grid.classList.contains('frt-profile-expanded')
+      ) return;
+
+      const bar = grid.previousElementSibling;
+
+      let top = Math.max(
+        0,
+        bar?.getBoundingClientRect().bottom || 0
+      );
+
+      let bottom = window.innerHeight;
+
+      // 별도의 내부 스크롤 영역이 있는 경우만 보정
+      if (
+        scroller !== document.scrollingElement &&
+        scroller !== document.documentElement
+      ) {
+        const rect = scroller.getBoundingClientRect();
+        const startY = rect.top + scroller.clientTop;
+
+        top = Math.max(top, startY);
+
+        bottom = Math.min(
+          bottom,
+          startY + scroller.clientHeight
+        );
+      }
+
+      // 유효한 화면 영역 확인
+      if (bottom <= top) return;
+
+      let best;
+      let nearest = Infinity;
+      for (const img of images) {
+        if (!grid.contains(img)) continue;
+        const r = img.getBoundingClientRect();
+        if (r.right <= 0 || r.left >= innerWidth) continue;
+        const visible = Math.min(r.bottom, bottom) - Math.max(r.top, top);
+        const distance = Math.abs(r.top + r.bottom - top - bottom);
+        if (visible > 0 && distance < nearest &&
+            visible >= Math.min(r.height, bottom - top) / 2) {
+          best = img;
+          nearest = distance;
+        }
+      }
+      if (!best) return;
+
+      frtCurrentCover.set(grid, best);
+
+      const state = frtThumbStates.get(best);
+      if (state && !state.expanded) frtShowProfilePhoto(best, true);
+    }
+  }
+
     // STEP A-22-6-4 홈피드용 경량 사진 우선 선택
   function frtFeedCandidates(post, path) {
     return Array.isArray(post.feed_source_paths) &&
@@ -466,6 +1471,12 @@
           return;
         }
 
+        const ownGrid = first.closest('#profileRecentRuns');
+
+        if (
+          ownGrid &&
+          frtCurrentCover.get(ownGrid) !== first
+        ) return;
         // 첫 번째 사진이 준비된 후 다음 사진 요청
         if (
           current === 0 &&
@@ -801,7 +1812,7 @@
   }
   const author = (map, id) => map.get(id) || '사용자';
 
-  function accountIdentity(map, id, compact = false) {
+  function accountIdentity(map, id, compact = false, homeViewer = null) {
     const identity = el(
       'span',
       undefined,
@@ -822,13 +1833,78 @@
       el('strong', author(map, id), 'frt-account-identity-name')
     );
 
-    // 계정명이 실제 화면에 나타날 때 사진을 조회한다.
-    const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting)) return;
+    // STEP 5-7-3-G-1
+    // 홈피드 작성자 사진은 준비가 끝난 뒤 표시
+    if (compact) avatar.style.visibility = 'hidden';
 
-      observer.disconnect();
-      void loadAvatar(avatar, id, compact);
+    // STEP 5-7-3-G-3-4 홈피드 첫 작성자 사진 조기 준비
+    let started = false;
+
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        void prepareAvatarOnce();
+      }
     });
+
+    if (compact) {
+      queueMicrotask(() => {
+        if (
+          identity.isConnected &&
+          identity.closest(
+            '#homeScreen:not(.hidden) .frt-social-list > .frt-social-card:first-child'
+          )
+        ) {
+          void prepareAvatarOnce();
+        }
+      });
+    }
+
+    async function prepareAvatarOnce() {
+      if (started) return;
+      started = true;
+      observer.disconnect();
+
+      if (!compact) {
+        void loadAvatar(avatar, id, compact);
+        return;
+      }
+
+      const reveal = () => {
+        avatar.style.visibility = '';
+      };
+
+      const timer = setTimeout(reveal, 3000);
+
+      try {
+        await loadAvatar(avatar, id, true, homeViewer);
+
+        const img = avatar.querySelector('img');
+        if (!img) return;
+
+        // 투명 여백 처리로 주소가 바뀌면 최종 사진까지 확인
+        for (let i = 0; i < 2; i++) {
+          if (!img.complete) {
+            await new Promise(resolve => {
+              img.addEventListener(
+                'load', resolve, { once: true }
+              );
+
+              img.addEventListener(
+                'error', resolve, { once: true }
+              );
+            });
+          }
+
+          if (img.complete) break;
+        }
+
+        await img.decode?.().catch(() => {});
+
+      } finally {
+        clearTimeout(timer);
+        reveal();
+      }
+    }
 
     observer.observe(identity);
 
@@ -1612,7 +2688,12 @@
 
     // STEP A-22-4 홈피드 작성자 소형 사진 사용
     authorRow.append(
-      accountIdentity(authors, post.user_id, true)
+      accountIdentity(
+        authors,
+        post.user_id,
+        true,
+        index === 0 ? current.id : null
+      )
     );
 
     const followStatus = el(
@@ -1750,32 +2831,65 @@
     // 홈피드 첫 번째 사진 다운로드 우선순위 강화
     img.fetchPriority = index === 0 ? 'high' : 'low';
 
-    // 사진 로딩 전 화면 공간 확보
-    img.style.aspectRatio = 'auto 1 / 1';
+    // STEP 5-7-3-G-2 홈피드 대표 사진 비율 재사용
+    const ratioKey = 'frt-home-ratios-v1:' + current.id;
+    const photoKey = JSON.stringify([post.id, post.image_path]);
 
-    // STEP 6-8-2-10-7-A-9
-    // 사진이 완전히 준비된 후 한 번에 표시
+    function readRatios() {
+      try {
+        const data = sessionStorage.getItem(ratioKey);
+        return new Map(JSON.parse(data || '[]'));
+      } catch {
+        return new Map();
+      }
+    }
+
+    const savedRatio = readRatios().get(photoKey);
+
+    img.style.aspectRatio =
+      Number.isFinite(savedRatio) && savedRatio > 0
+        ? 'auto ' + savedRatio
+        : 'auto 3 / 4';
+
+    img.addEventListener('load', () => {
+      if (
+        token !== generation ||
+        !img.naturalWidth ||
+        !img.naturalHeight
+      ) return;
+
+      const ratio = img.naturalWidth / img.naturalHeight;
+      if (ratio === savedRatio) return;
+
+      try {
+        const ratios = readRatios();
+        ratios.set(photoKey, ratio);
+
+        sessionStorage.setItem(
+          ratioKey,
+          JSON.stringify([...ratios].slice(-100))
+        );
+      } catch {
+        // 저장할 수 없어도 사진 표시는 계속 진행
+      }
+    }, { once: true });
+
+    // STEP 5-7-3-G-3-5 홈피드 첫 대표 사진 표시
     img.style.transition = 'none';
     img.style.opacity = '0';
 
     img.addEventListener('load', async () => {
-      try {
-        // 브라우저의 이미지 디코딩 완료 대기
-        await img.decode?.();
-
-      } catch {
-        // 로딩 완료 후 디코딩 실패 시에도 표시 시도
+      if (index !== 0) {
+        try {
+          await img.decode?.();
+        } catch {
+          // 로딩된 사진은 표시 시도
+        }
       }
 
-      // 완성된 사진 즉시 표시
-      if (
-        img.isConnected &&
-        token === generation
-      ) {
+      if (img.isConnected && token === generation) {
         img.style.opacity = '1';
-
       }
-
     }, { once: true });
 
         // STEP A-22-6-4 대표 사진 WebP 우선 다운로드
@@ -1788,6 +2902,85 @@
       );
 
       let mounted = false;
+
+            // STEP 5-7-3-G-3-10-4
+      // 홈피드 첫 게시물 대표 사진 기기 캐시
+      const slot = '/__frt_home_first__';
+      let retry = false;
+
+      async function getCover(path) {
+        let cache;
+
+        const key = encodeURIComponent(JSON.stringify([
+          current.id,
+          post.user_id,
+          post.id,
+          path
+        ]));
+
+        // 홈피드 첫 번째 게시물만 기기 캐시 사용
+        if (index === 0) {
+          try {
+            // STEP G-3-10-6 미리 읽은 대표 사진 사용
+            if (!retry) {
+              const file = await window.frtTakeHomePhoto?.(
+                slot,
+                key
+              );
+
+              if (file) {
+                return { file, local: true };
+              }
+            }
+
+            cache = await caches.open('frt-home-first-v1');
+
+            const hit = retry
+              ? null
+              : await cache.match(slot);
+
+            if (
+              hit?.headers.get('x-frt-key') === key &&
+              Number(hit.headers.get('x-frt-until')) > Date.now()
+            ) {
+              const file = await hit.blob();
+
+              if (file.size) {
+                return { file, local: true };
+              }
+            }
+          } catch {
+            // 캐시 사용 불가 시 기존 다운로드 진행
+          }
+        }
+
+        if (token !== generation) return {};
+
+        const signed = await frtCoverUrl(current.id, path);
+        const url = signed.data?.signedUrl;
+
+        if (!cache || !url || token !== generation) {
+          return { url };
+        }
+
+        try {
+          const res = await fetch(url, {
+            priority: 'high'
+          });
+
+          if (!res.ok) return {};
+
+          const file = await res.blob();
+
+          if (file.size) {
+            return { file, cache, key };
+          }
+
+          return {};
+        } catch {
+          return { url };
+        }
+      }
 
       async function next() {
         if (
@@ -1808,46 +3001,92 @@
           return;
         }
 
-        const signed = await frtCoverUrl(
-          current.id,
-          path
-        );
+        // STEP 5-7-3-G-3-10-4
+        // 기기 사진 우선 사용
+        const { file, local, cache, key, url } =
+          await getCover(path);
 
         if (
           token !== generation ||
           !img.isConnected
         ) return;
 
-        // 경량 이미지 주소 발급 실패 시 원본 사용
-        if (!signed.data?.signedUrl) {
-          return next();
-        }
+        const src = file
+          ? URL.createObjectURL(file)
+          : url;
 
-        // 사진 다운로드 실패 시 다음 경로 시도
-        img.onerror = () => {
-          img.onerror = null;
-
+        if (!src) {
           frtCoverCache.delete(
             JSON.stringify([current.id, path])
           );
 
+          return next();
+        }
+
+        const loaded = () => {
+          if (file) URL.revokeObjectURL(src);
+
+          if (
+            token !== generation ||
+            !img.isConnected
+          ) return;
+
+          if (!cache) return;
+
+          const headers = {
+            'x-frt-key': key,
+            'x-frt-until': String(Date.now() + 3600000)
+          };
+
+          cache.put(
+            slot,
+            new Response(file, { headers })
+          ).catch(() => {});
+        };
+
+        img.addEventListener('load', loaded, {
+          once: true
+        });
+
+        // STEP 5-7-3-G-3-10-4
+        // 기기 사진 오류 복구 및 기존 슬라이드 유지
+        img.onerror = () => {
+          img.onerror = null;
+
+          img.removeEventListener('load', loaded);
+
+          if (file) URL.revokeObjectURL(src);
+
+          if (
+            token !== generation ||
+            !img.isConnected
+          ) return;
+
+          if (local) {
+            // 기기 사진 오류 시 서버 사진 재시도
+            retry = true;
+
+            paths.unshift(path);
+          } else {
+            // WebP 실패 시 기존 원본 경로 사용
+            frtCoverCache.delete(
+              JSON.stringify([current.id, path])
+            );
+          }
+
           void next();
         };
 
+        img.src = src;
+
         if (!mounted) {
           mounted = true;
-
-          img.src = signed.data.signedUrl;
 
           // 기존 다중 사진 슬라이드 유지
           frtMountGallery(img, {
             ...post,
             viewerId: current.id
           });
-
-        } else {
-          // WebP 실패 시 기존 슬라이드에서 원본 사용
-          img.src = signed.data.signedUrl;
         }
       }
 
@@ -2027,6 +3266,41 @@
         );
       }
 
+            // STEP G-3-9-1 홈피드 첫 사진 주소 요청 재사용
+      const cover = earlyResult?.frtFirstCover;
+      const firstPost = posts[0];
+
+      if (
+        cover &&
+        selectedScope === 'recommended' &&
+        cover.viewer === current.id &&
+        firstPost &&
+        cover.postId === firstPost.id &&
+        cover.path === frtFeedCandidates(
+          firstPost, firstPost.image_path
+        )[0] &&
+        cover.until > Date.now()
+      ) {
+        const key = JSON.stringify([
+          current.id,
+          cover.path
+        ]);
+
+        const cached = frtCoverCache.get(key);
+
+        if (!cached || cached.until <= Date.now()) {
+          frtCoverCache.set(key, cover);
+
+          cover.request.then(result => {
+            if (
+              !result?.data?.signedUrl &&
+              frtCoverCache.get(key) === cover
+            ) {
+              frtCoverCache.delete(key);
+            }
+          });
+        }
+      }
       // STEP 6-8-2-10-7-A-11
       // 작성자 조회 완료를 기다리지 않고 사진 요청 시작
       const authors = new Map();
@@ -2036,7 +3310,6 @@
       );
 
       list.dataset.feedScope = selectedScope;
-
       list.replaceChildren(...cards);
 
       // 작성자 이름은 별도로 조회 후 반영
@@ -2502,11 +3775,30 @@
   const avatarCache = new Map();
 
     // STEP A-22-4 홈피드 소형 프로필 사진 우선 사용
-  async function fetchAvatarBlob(owner, compact = false) {
-    const files = checked(await avatarBucket.list(owner, {
-      search: 'avatar',
-      limit: 10
-    })) || [];
+  async function fetchAvatarBlob(owner, compact = false, context = {}) {
+    // STEP G-3-10-7
+    // 미리 요청한 첫 작성자 사진 정보 재사용
+    const early = compact
+      ? window.frtTakeHomeAvatarList?.(
+          owner,
+          context.homeViewer
+        )
+      : null;
+
+    const result = early ? await early : null;
+
+    const reused =
+      Array.isArray(result?.data) &&
+      !result.error;
+
+    const files = reused
+      ? result.data
+      : checked(
+          await avatarBucket.list(owner, {
+            search: 'avatar',
+            limit: 10
+          })
+        ) || [];
 
     const original = files.find(
       f => f.name === 'avatar.png'
@@ -2541,6 +3833,86 @@
       return blob;
     }
 
+        // STEP 5-7-3-G-3-10-3
+    // 홈피드 첫 게시물 작성자 사진 기기 캐시
+    async function downloadHomeAvatar(name) {
+      // STEP G-3-10-5-3
+      // 사진 다운로드 직전 홈피드 요청 연결 확인
+      context.started = true;
+
+      const homeViewer = context.homeViewer;
+
+      if (!compact || !homeViewer) return download(name);
+
+      const meta = files.find(f => f.name === name);
+      if (!meta?.updated_at) return download(name);
+
+      const slot = '/__frt_home_avatar__';
+
+      const key = encodeURIComponent(JSON.stringify([
+        homeViewer, owner, name, meta.id, meta.updated_at
+      ]));
+
+      let cache;
+
+      try {
+        // STEP G-3-10-6 미리 읽은 작성자 사진 사용
+        const ready = await window.frtTakeHomePhoto?.(
+          slot,
+          key
+        );
+
+        if (ready) {
+          const bitmap = await createImageBitmap(ready);
+
+          bitmap.close();
+
+          return ready;
+        }
+
+        cache = await caches.open('frt-home-first-v1');
+
+        const hit = await cache.match(slot);
+
+        if (
+          hit?.headers.get('x-frt-key') === key &&
+          Number(hit.headers.get('x-frt-until')) > Date.now()
+        ) {
+          const blob = await hit.blob();
+
+          if (blob.size) {
+            const bitmap = await createImageBitmap(blob);
+            bitmap.close();
+
+            return blob;
+          }
+        }
+      } catch {
+        // 캐시를 읽지 못하면 기존 다운로드 사용
+      }
+
+      const blob = await download(name);
+
+      if (cache) {
+        try {
+          const headers = {
+            'x-frt-key': key,
+            'x-frt-until': String(Date.now() + 3600000)
+          };
+
+          cache.put(
+            slot,
+            new Response(blob, { headers })
+          ).catch(() => {});
+        } catch {
+          // 저장에 실패해도 받아온 사진 표시
+        }
+      }
+
+      return blob;
+    }
+
+
     const small = files.find(
       f => f.name === 'avatar-192.png'
     );
@@ -2554,7 +3926,7 @@
       Date.parse(original.updated_at)
     ) {
       try {
-        const blob = await download(small.name);
+        const blob = await downloadHomeAvatar(small.name);
 
         // 손상된 썸네일 확인
         const url = URL.createObjectURL(blob);
@@ -2576,7 +3948,7 @@
     }
 
     // 기존 회원 또는 썸네일 오류 시 원본 사용
-    return download(original.name);
+    return downloadHomeAvatar(original.name);
   }
 
 
@@ -2599,28 +3971,65 @@
   }
 
     // STEP A-22-4 원본과 소형 사진 캐시 분리
-  async function loadAvatar(node, owner, compact = false) {
-    const request = {};
-
-    avatarRequests.set(node, request);
-    paintAvatar(node, null);
-
-    if (!owner) return;
-
+  async function loadAvatar(node, owner, compact = false, homeViewer = null) {
+    // STEP 5-7-3-F-1
+    // 내 프로필 사진 재진입 깜빡임 방지
     const epoch = reactionAccountEpoch;
 
     const key = compact
       ? owner + '/192'
       : owner;
 
-    let entry = avatarCache.get(key);
+    const cached = avatarCache.get(key);
 
+    const previous = avatarRequests.get(node);
+
+    // 같은 계정의 유효한 기존 프로필 사진 유지
+    if (
+      owner &&
+      node.classList.contains('frt-avatar-edit') &&
+      cached &&
+      cached.until > Date.now() &&
+      previous?.entry === cached &&
+      previous.epoch === epoch &&
+      node.querySelector('img')
+    ) return;
+
+    const request = { epoch };
+
+    avatarRequests.set(node, request);
+    paintAvatar(node, null);
+
+    if (!owner) return;
+
+    let entry = cached;
+
+    // STEP G-3-10-5-3
+    // 기존 사진 요청 유지 및 홈피드 캐시 연결
     if (!entry || entry.until <= Date.now()) {
+      const context = {
+        homeViewer,
+        started: false
+      };
+
       entry = cacheAvatar(
         key,
-        fetchAvatarBlob(owner, compact)
+        fetchAvatarBlob(owner, compact, context)
       );
+
+      entry.context = context;
+
+    } else if (
+      homeViewer &&
+      compact &&
+      entry.context
+    ) {
+      if (!entry.context.started) {
+        entry.context.homeViewer = homeViewer;
+      }
     }
+
+    request.entry = entry;
 
     try {
       const blob = await entry.promise;
@@ -2857,8 +4266,12 @@
           selectedOwner + '/192',
           Promise.resolve(savedSmall || blob)
         );
-        // 이전 사진 조회가 늦게 끝나도 새 사진을 덮지 않는다.
-        avatarRequests.set(avatar, {});
+        // STEP 5-7-3-F-1-2
+        // 변경한 프로필 사진 재진입 시 그대로 유지
+        avatarRequests.set(avatar, {
+          epoch: reactionAccountEpoch,
+          entry: avatarCache.get(selectedOwner)
+        });
 
         const preview = URL.createObjectURL(blob);
         paintAvatar(avatar, preview);
@@ -2898,28 +4311,68 @@
 
       const currentVersion = version;
 
-      // STEP 6-8-2-10-7-A-22-2
-      // 내 프로필 화면이 열려 있을 때만 사진 조회
       setTimeout(() => {
-        if (
-          currentVersion !== version ||
-          !owner ||
-          uploading ||
-          screen.classList.contains('hidden') ||
-          screen.classList.contains('frt-viewing-public-profile')
-        ) return;
-
-        void loadAvatar(avatar, owner);
+        if (currentVersion === version) {
+          void prepareMyAvatar();
+        }
       }, 0);
     });
+
+    // STEP 5-7-3-F-2 내 프로필 사진 미리 준비
+    let loadingVersion = -1;
+
+    async function prepareMyAvatar() {
+      if (
+        !owner ||
+        uploading ||
+        loadingVersion === version
+      ) return;
+
+      const token = version;
+      loadingVersion = token;
+      let pin;
+
+      try {
+        // 기존 원본 캐시 또는 홈피드 소형 사진 재사용
+        const full = avatarCache.get(owner);
+
+        const compact =
+          !full || full.until <= Date.now();
+
+        const task = loadAvatar(
+          avatar,
+          owner,
+          compact
+        );
+
+        // 사진을 준비하는 동안 기본 F 표시 방지
+        const letter = avatar.querySelector(
+          '.frt-avatar-letter'
+        );
+
+        pin = letter?.parentElement;
+
+        if (pin) pin.style.visibility = 'hidden';
+
+        await task;
+
+      } finally {
+        if (pin) pin.style.visibility = '';
+
+        if (loadingVersion === token) {
+          loadingVersion = -1;
+        }
+      }
+    }
 
     new MutationObserver(() => {
       if (
         !screen.classList.contains('hidden') &&
-        !screen.classList.contains('frt-viewing-public-profile') &&
-        !uploading
+        !screen.classList.contains(
+          'frt-viewing-public-profile'
+        )
       ) {
-        void loadAvatar(avatar, owner);
+        void prepareMyAvatar();
       }
     }).observe(screen, {
       attributes: true,
@@ -3544,11 +4997,186 @@
   // STEP 6-8-2-8 기기 저장 사진 재사용 관리
   const frtLocalImageKeys = new WeakMap();
 
+    // STEP 8-5-2-4 내 프로필 첫 6장 동시 표시 및 재진입 처리
+  const ownGridSnapshots = new WeakMap();
+  const ownFirstBatch = 6;
+
+  // 원본 load 중 WebP로 src가 바뀌면 최종 이미지의 디코딩까지 기다린다.
+  function prepareOwnPhoto(img) {
+    img.loading = 'eager';
+
+    return new Promise(resolve => {
+      let finished = false;
+
+      const timer = setTimeout(() => finish(false), 8000);
+
+      function finish(ok) {
+        if (finished) return;
+
+        finished = true;
+        clearTimeout(timer);
+
+        img.removeEventListener('load', loaded);
+        img.removeEventListener('error', failed);
+
+        if (!ok) img.style.display = 'none';
+
+        resolve(ok);
+      }
+
+      function failed() {
+        finish(false);
+      }
+
+      async function loaded() {
+        if (finished || !img.complete || !img.naturalWidth) {
+          return;
+        }
+
+        const src = img.src;
+
+        try {
+          await img.decode?.();
+        } catch {
+          // Safari에서는 실제 이미지 로딩 상태를 다시 확인
+        }
+
+        if (src === img.src && img.complete) {
+          finish(img.naturalWidth > 0);
+        }
+      }
+
+      img.addEventListener('load', loaded);
+      img.addEventListener('error', failed);
+
+      if (img.complete && img.naturalWidth) {
+        void loaded();
+      } else if (img.complete && img.hasAttribute('src')) {
+        failed();
+      }
+    });
+  }
+
+    // STEP 5-7-3-D-4-4
+  // 프로필 버튼을 누르는 순간 첫 서버 조회 시작
+  let ownPress = null;
+
+  function readOwnPage(owner, offset) {
+    return Promise.all([
+      offset === 0 ? user() : null,
+
+      client.from('frt_social_posts')
+        .select(
+          'id,user_id,source_record_id,image_path,extra_image_paths,feed_source_paths,caption,created_at,updated_at'
+        )
+        .eq('user_id', owner)
+        .order('created_at', { ascending: false })
+        .order('id')
+        .range(offset, offset + 49)
+    ]);
+  }
+
+  document.addEventListener('pointerdown', e => {
+    ownPress = null;
+
+    if (
+      !e.isPrimary ||
+      e.button !== 0 ||
+      !e.target.closest?.(
+        '#profileFeedBtn, [data-page-target="profile"]'
+      ) ||
+      !document.getElementById(
+        'profileFeedScreen'
+      )?.classList.contains('hidden') ||
+      typeof frtRecordsState === 'undefined'
+    ) return;
+
+    const { owner, epoch, ready } = frtRecordsState;
+
+    if (!ready || !owner || owner === 'guest') return;
+
+    const entry = {
+      owner,
+      epoch,
+      at: performance.now(),
+      request: readOwnPage(owner, 0)
+    };
+
+    ownPress = entry;
+
+    const clear = () => {
+      if (ownPress === entry) ownPress = null;
+    };
+
+    // STEP 5-7-3-D-4-4-2
+    // 정상 응답은 버튼을 누른 시점부터
+    // 최대 450ms 동안 재사용
+    entry.request.then(([account, result]) => {
+      if (account?.id !== owner || result?.error) {
+        clear();
+      }
+    }, clear);
+
+    // 사용하지 않은 조회 결과 자동 정리
+    setTimeout(clear, 450);
+  }, true);
+
+  document.addEventListener('pointercancel', () => {
+    ownPress = null;
+  }, true);
+
+  // 동일 계정의 진행 중인 첫 조회만 재사용
+  function takeOwnPage(owner, epoch, offset) {
+    if (offset !== 0) {
+      return readOwnPage(owner, offset);
+    }
+
+    const entry = ownPress;
+    ownPress = null;
+
+    if (
+      entry &&
+      entry.owner === owner &&
+      entry.epoch === epoch &&
+      performance.now() - entry.at < 450
+    ) {
+
+      return entry.request;
+    }
+
+    return readOwnPage(owner, 0);
+  }
   window.frtCompleteOwnGrid = async function (
-    grid, owner, epoch, localPosts, keepGrid = false
+    grid, owner, epoch, localPosts
   ) {
+
     const revision = ++ownGridRevision;
+
     const screen = grid.closest('#profileFeedScreen');
+
+    const snapshot = ownGridSnapshots.get(grid);
+
+    const signature = JSON.stringify(
+      localPosts.map(p => [
+        p.id,
+        p.publishedContentPhotoId,
+        p.publishedAt,
+        p.publishedCaption
+      ])
+    );
+
+    // 동일 계정 및 동일 게시물 상태라면 기존 사진 유지
+    const keepGrid =
+      !!snapshot &&
+      snapshot.owner === owner &&
+      snapshot.epoch === epoch &&
+      snapshot.signature === signature &&
+      snapshot.first === grid.firstElementChild;
+
+    if (!keepGrid) {
+      ownGridSnapshots.delete(grid);
+      grid.replaceChildren();
+    }
 
     const valid = () =>
       revision === ownGridRevision &&
@@ -3570,17 +5198,8 @@
         el('div', text, 'feed-card small-feed-card')
       );
 
-    // STEP 6-8-2-7 기존 사진이 있으면 로딩 문구 생략
-    if (
-      !keepGrid &&
-      !grid.classList.contains('frt-profile-expanded')
-    ) {
-      notice('게시물을 불러오고 있어요.');
-    }
-
     try {
-      if ((await user()).id !== owner || !valid()) return;
-
+      // STEP 5-7-3-C-1 계정 확인 및 게시물 조회 병렬 처리
       // 기존 게시물 중복 방지
       const known = new Map(
         localPosts.map(p => [
@@ -3592,21 +5211,26 @@
       const additions = [];
       const serverIds = new Set();
 
+      // STEP 5-7-3-C-2 먼저 준비한 사진 작업 보관
+      const earlyPhotos = new WeakMap();
+
       // 현재 계정의 서버 게시물을 50개씩 조회
       for (let offset = 0; valid(); offset += 50) {
-        const rows = checked(
-          await client
-            .from('frt_social_posts')
-            .select(
-              'id,user_id,source_record_id,image_path,extra_image_paths,caption,created_at,updated_at'
-            )
-            .eq('user_id', owner)
-            .order('created_at', { ascending: false })
-            .order('id')
-            .range(offset, offset + 49)
-        ) || [];
+        // STEP 5-7-3-D-4-4
+        // 미리 시작한 서버 조회 재사용
+        const [account, result] = await takeOwnPage(
+          owner,
+          epoch,
+          offset
+        );
 
+        // 화면 및 계정 변경 확인
         if (!valid()) return;
+
+        // 로그인 계정과 현재 기록 소유자 일치 확인
+        if (offset === 0 && account?.id !== owner) return;
+
+        const rows = checked(result) || [];
 
         const batch = [];
 
@@ -3632,7 +5256,9 @@
           if (!valid()) return;
 
           await Promise.all(
-            batch.slice(i, i + 6).map(async post => {
+            batch.slice(i, i + 6).map(async (post, index) => {
+              const order = offset + i + index;
+
               const card = el(
                 'div',
                 undefined,
@@ -3640,20 +5266,7 @@
               );
 
               try {
-                // STEP 6-7-4 내 프로필 대표 사진 주소 재사용
-                const data = checked(
-                  await frtCoverUrl(
-                    owner,
-                    post.image_path
-                  )
-                );
-
-                if (!valid()) return;
-
-                if (!data?.signedUrl) {
-                  throw new Error('이미지 주소 없음');
-                }
-
+                                // STEP 5-7-2-E-2-B 캐시 확인 후 필요한 주소만 요청
                 const image = el(
                   'img',
                   undefined,
@@ -3666,17 +5279,38 @@
                   );
 
                 image.alt = '내 기록 게시물';
-                image.loading = 'lazy';
 
-                // STEP 6-8-2-2 내 프로필 고품질 썸네일
-                frtBindGridPhoto(
+                // 첫 6장 즉시 준비
+                image.loading =
+                  order < ownFirstBatch
+                    ? 'eager'
+                    : 'lazy';
+
+                // 메모리 → IndexedDB → 서버 순서로 확인
+                await frtBindOwnThumb(
                   image,
-                  data.signedUrl,
                   owner,
-                  post.image_path
+                  post,
+                  order,
+                  valid
                 );
 
+                // 사진 준비 중 계정 및 화면 변경 확인
+                if (!valid()) return;
+
                 card.append(image);
+
+                // STEP 5-7-3-C-2
+                // 기기에 저장된 첫 6장 조기 준비
+                if (
+                  order < ownFirstBatch &&
+                  image.dataset.frtCache
+                ) {
+                  earlyPhotos.set(
+                    image,
+                    prepareOwnPhoto(image)
+                  );
+                }
 
               } catch (error) {
                 const key = String(post.source_record_id);
@@ -3723,6 +5357,7 @@
               }
 
               additions.push({
+                order,
                 card,
                 time: known.get(
                   String(post.source_record_id)
@@ -3735,7 +5370,7 @@
         if (rows.length < 50) break;
       }
 
-            // STEP 6-4-7 서버 목록에 없는 기록만 삭제 이력 확인
+      // STEP 6-4-7 서버 목록에 없는 기록만 삭제 이력 확인
       const candidates = [...new Set(
         localPosts
           .filter(item =>
@@ -3746,13 +5381,69 @@
           .filter(id => !serverIds.has(id))
       )];
 
+      // STEP 5-7-3-C-3-3
+      // 마지막 삭제 조회와 계정 재확인 병행
+      if (!valid()) return;
+
+            // STEP 5-7-3-D-1
+      // 기기 사진을 화면 밖에서 먼저 준비
+      const localPreview = new Map();
+
+      if (!keepGrid && candidates.length) {
+        const ids = new Set(candidates);
+
+        // 기기에 남아 있는 최근 게시물 최대 2장
+        const picks = localPosts
+          .filter(p =>
+            p.publishedContentPhotoId &&
+            ids.has(String(p.id))
+          )
+          .sort((a, b) =>
+            known.get(String(b.id)) -
+            known.get(String(a.id))
+          )
+          .slice(0, 2);
+
+        for (const p of picks) {
+          const id = String(p.id);
+
+          if (localPreview.has(id)) continue;
+
+          // 실제 화면에 표시하지 않는 임시 영역
+          const temp = el('div');
+
+          const img = el(
+            'img',
+            undefined,
+            'recent-run-photo'
+          );
+
+          img.dataset.frtContentPhoto =
+            encodeURIComponent(
+              String(p.publishedContentPhotoId)
+            );
+
+          temp.append(img);
+
+          // 기기 저장 사진 준비 및 재사용
+          localPreview.set(id, img);
+
+          earlyPhotos.set(
+            img,
+            prepareOwnPhoto(img)
+          );
+
+          frtLoadPublishedContentImages(
+            temp,
+            valid
+          );
+        }
+      }
       const deletedIds = new Set();
 
-      // 최대 50개씩 묶어서 조회
-      for (let i = 0; i < candidates.length; i += 50) {
-        if (!valid()) return;
-
-        const deleted = checked(
+      // 삭제 이력 조회 함수
+      const readDeleted = async i => {
+        const rows = checked(
           await client
             .from('frt_social_post_deletions')
             .select('source_record_id')
@@ -3763,52 +5454,73 @@
             )
         );
 
-        if (!valid()) return;
-
-        if (!Array.isArray(deleted)) {
+        if (!Array.isArray(rows)) {
           throw new Error('삭제 이력 조회 실패');
         }
 
-        for (const row of deleted) {
+        for (const row of rows) {
           deletedIds.add(
             String(row.source_record_id)
           );
         }
+      };
+
+      // 조회 대상이 50개를 넘으면 순차 처리
+      let offset = 0;
+
+      while (offset + 50 < candidates.length) {
+        await readDeleted(offset);
+
+        if (!valid()) return;
+
+        offset += 50;
       }
-      // STEP 6-4-2 계정과 화면 상태 재확인
-      if (
-        !valid() ||
-        (await user()).id !== owner ||
-        !valid()
-      ) {
+
+      // 마지막 삭제 조회와 계정 재확인 동시 실행
+      const [account] = await Promise.all([
+        user(),
+
+        offset < candidates.length
+          ? readDeleted(offset)
+          : null
+      ]);
+
+      // 계정 및 화면 상태 최종 검증
+      if (!valid() || account?.id !== owner) {
         return;
       }
 
-      // 게시물 상세 화면을 보고 있다면 닫은 후 갱신
-      if (grid.classList.contains('frt-profile-expanded')) {
-        const observer = new MutationObserver(() => {
-          if (
-            !valid() ||
-            !grid.classList.contains('frt-profile-expanded')
-          ) {
-            observer.disconnect();
+      function deferIfExpanded() {
+        // 게시물 상세 화면을 보고 있다면 닫은 후 갱신
+        if (grid.classList.contains('frt-profile-expanded')) {
+          const observer = new MutationObserver(() => {
+            if (
+              !valid() ||
+              !grid.classList.contains('frt-profile-expanded')
+            ) {
+              observer.disconnect();
 
-            if (valid()) {
-              window.frtCompleteOwnGrid(
-                grid, owner, epoch, localPosts, keepGrid
-              );
+              if (valid()) {
+                window.frtCompleteOwnGrid(
+                  grid, owner, epoch, localPosts
+                );
+              }
             }
-          }
-        });
+          });
 
-        observer.observe(grid, {
-          attributes: true,
-          attributeFilter: ['class'],
-          childList: true
-        });
+          observer.observe(grid, {
+            attributes: true,
+            attributeFilter: ['class'],
+            childList: true
+          });
 
-        return;
+          return true;
+        }
+
+        return false;
       }
+
+      if (deferIfExpanded()) return;
 
       // STEP 6-4-2 보완: 내 기록에만 남은 게시 카드 복원
       // STEP 6-4-7 서버 게시물 및 삭제 이력 제외
@@ -3832,11 +5544,21 @@
           'feed-card recent-run-card'
         );
 
-        const image = el(
-          'img',
-          undefined,
-          'recent-run-photo'
-        );
+        // STEP 5-7-3-D-1
+        // 먼저 준비한 기기 사진이 일치하면 재사용
+        const preview = localPreview.get(key);
+
+        const image =
+          preview?.dataset.frtContentPhoto ===
+          encodeURIComponent(
+            String(item.publishedContentPhotoId)
+          )
+            ? preview
+            : el(
+                'img',
+                undefined,
+                'recent-run-photo'
+              );
 
         image.dataset.frtSourceRecord =
           encodeURIComponent(key);
@@ -3846,7 +5568,9 @@
             String(item.publishedContentPhotoId)
           );
 
-        image.alt = '내 기록 게시물';
+        if (!image.alt) {
+          image.alt = '내 기록 게시물';
+        }
 
         card.append(image);
 
@@ -3865,6 +5589,7 @@
           time: known.get(key) || 0
         });
       }
+
       // STEP 6-4-2 서버 게시물이 없는 경우
       if (!additions.length) {
         notice('아직 게시한 콘텐츠가 없습니다');
@@ -3872,14 +5597,15 @@
       }
 
       // 최초 게시 날짜 기준 최신순 정렬
-      additions.sort((a, b) => b.time - a.time);
+      additions.sort((a, b) =>
+        b.time - a.time ||
+        (a.order ?? Infinity) - (b.order ?? Infinity)
+      );
 
-      // STEP 6-8-2-8 기존 기기 저장 사진 재사용
+      // 기존 기기 저장 사진 재사용
       const selector = 'img[data-frt-content-photo]';
       const previous = new Map();
-      const toLoad = [];
 
-      // 이미 정상적으로 표시된 기기 사진 확인
       if (keepGrid) {
         for (const img of grid.querySelectorAll(selector)) {
           const key = frtLocalImageKeys.get(img);
@@ -3887,45 +5613,99 @@
           if (
             key &&
             img.complete &&
-            img.naturalWidth > 0
+            img.naturalWidth &&
+            img.style.display !== 'none'
           ) {
             previous.set(key, img);
           }
         }
       }
 
-      // 계정, 기록, 사진 ID가 동일하면 기존 사진 재사용
-      for (const { card } of additions) {
-        const img = card.querySelector(selector);
+      const reuse = [];
+      const later = [];
+      const pending = [];
 
-        if (!img) continue;
+      additions.forEach(({ card }, index) => {
+        const img = card.querySelector('img.recent-run-photo');
 
-        const key = JSON.stringify([
-          owner,
-          epoch,
-          img.dataset.frtSourceRecord,
-          img.dataset.frtContentPhoto
-        ]);
+        if (!img) return;
 
-        const old = previous.get(key);
+        const local = img.matches(selector);
 
-        if (old) {
-          img.replaceWith(old);
-          previous.delete(key);
+        if (local) {
+          const key = JSON.stringify([
+            owner,
+            epoch,
+            img.dataset.frtSourceRecord,
+            img.dataset.frtContentPhoto
+          ]);
 
-        } else {
+          const old = previous.get(key);
+
+          if (old) {
+            reuse.push([img, old]);
+            previous.delete(key);
+            return;
+          }
+
           frtLocalImageKeys.set(img, key);
-          toLoad.push(card);
         }
+
+        // STEP 5-7-3-C-2 먼저 준비한 사진 재사용
+        if (index < ownFirstBatch) {
+          pending.push(
+            (
+              earlyPhotos.get(img) ??
+              prepareOwnPhoto(img)
+            ).then(ok => {
+              if (!ok) {
+                card.append(
+                  el('p', '사진을 불러오지 못했어요.')
+                );
+              }
+            })
+          );
+
+          // STEP 5-7-3-D-1
+          // 먼저 준비한 사진의 중복 조회 방지
+          if (local && !earlyPhotos.has(img)) {
+            frtLoadPublishedContentImages(
+              card,
+              valid
+            );
+          }
+
+        } else if (local && !earlyPhotos.has(img)) {
+          later.push(card);
+        }
+      });
+
+      // 첫 사진 6장의 준비가 완료될 때까지 대기
+      await Promise.all(pending);
+
+      // 계정 및 화면 상태 최종 확인
+      if (!valid() || deferIfExpanded()) return;
+
+      // 기존 사진을 최종 교체 시점까지 유지
+      for (const [img, old] of reuse) {
+        img.replaceWith(old);
       }
 
-      // 최신 게시물 목록 반영
+      // STEP 8-5-2-4 준비된 사진을 한 번에 표시
       grid.replaceChildren(
         ...additions.map(item => item.card)
       );
 
-      // 새로 추가되거나 변경된 기기 사진만 조회
-      toLoad.forEach(card => {
+      // 프로필 재진입을 위한 현재 상태 보관
+      ownGridSnapshots.set(grid, {
+        owner,
+        epoch,
+        signature,
+        first: grid.firstElementChild
+      });
+
+      // 첫 6장 이후의 기기 저장 사진 불러오기
+      later.forEach(card => {
         frtLoadPublishedContentImages(card);
       });
 
@@ -3933,7 +5713,7 @@
       if (valid()) {
         console.warn('내 게시물 조회 실패', error);
 
-        // STEP 6-8-2-7 자동 갱신 실패 시 기존 사진 유지
+        // 자동 갱신 실패 시 기존 사진 유지
         if (
           keepGrid &&
           grid.querySelector('img.recent-run-photo')
@@ -4034,6 +5814,13 @@
   const menuStyle = el('style');
 
   menuStyle.textContent = `
+    /* STEP 8-5-2-3 사진 준비 중 배너 먼저 노출 방지 */
+    #profileFeedScreen:not(.frt-viewing-public-profile)
+      .recent-feed:has(> #profileRecentRuns:empty)
+      + [data-ad-slot="profile-feed-banner"] {
+      visibility: hidden;
+    }
+
     #profileRecentRuns.frt-profile-expanded > .recent-run-card {
       position: relative;
     }
@@ -4307,6 +6094,8 @@
           if (grid.closest(
             '#profileFeedScreen:not(.hidden):not(.frt-viewing-public-profile)'
           )) {
+            // STEP 8-5-2-4 삭제된 게시물 재표시 방지
+            ownGridSnapshots.delete(grid);
             renderRecordProfileFeed();
           }
 
@@ -4849,6 +6638,11 @@
       if (!active) return;
 
       const saved = active;
+
+      // STEP 5-7-2-E-2-D-1-F
+      // 상세 게시물 위치 보정 종료
+      saved.stopAlign?.();
+
       active = null;
 
       clearPostMenu(saved.grid);
@@ -4935,23 +6729,93 @@
       grid.before(bar);
       grid.classList.add('frt-profile-expanded');
 
-      // STEP 6-8-2-2 상세 화면 고화질 원본 복원
-      frtSetGridMode(grid, true);
+      // STEP 5-7-2-E-2-D-1 선택한 게시물 원본 우선 표시
+      frtSetGridMode(grid, true, card);
 
       refreshProfileCaptions(grid, true);
-      void mountProfileReactions(grid);
 
-      requestAnimationFrame(() => {
-        if (
-          active?.card === card &&
-          card.isConnected
-        ) {
+      // STEP 5-7-2-E-2-D-1-F
+      // 상세 게시물 초기 위치 안정화
+      const view = active;
+      const loading = mountProfileReactions(grid);
+
+      function alignCard() {
+        if (active === view && card.isConnected) {
           card.scrollIntoView({
             block: 'start',
-            behavior: 'auto'
+            behavior: 'instant'
           });
         }
+      }
+
+      // 최초 화면 위치 즉시 정렬
+      alignCard();
+
+      // 내 기록프로필피드에만 적용
+      if (grid.id !== 'profileRecentRuns') return;
+
+      const photo = card.querySelector(
+        'img.recent-run-photo'
+      );
+
+      if (!photo) return;
+
+      // 제목 하단과 사진 상단 사이의 거리
+      const gap = () =>
+        photo.getBoundingClientRect().top -
+        bar.getBoundingClientRect().bottom;
+
+      // 마지막 게시물 등 최초 정렬이 제한된 경우 유지
+      if (Math.abs(gap()) > 1) return;
+
+      const control = new AbortController();
+
+      // 좋아요, 댓글, 갤러리 구성 과정 감지
+      const watch = new MutationObserver(() => {
+        if (
+          active !== view ||
+          !photo.isConnected ||
+          screen.classList.contains('hidden')
+        ) {
+          stop();
+          return;
+        }
+
+        // 위치가 변경된 경우에만 재정렬
+        if (Math.abs(gap()) > 1) {
+          alignCard();
+        }
       });
+
+      // 위치 관찰 및 이벤트 종료
+      function stop() {
+        watch.disconnect();
+        control.abort();
+      }
+
+      view.stopAlign = stop;
+
+      // 사용자가 직접 조작하면 자동 정렬 종료
+      for (const type of [
+        'wheel',
+        'touchstart',
+        'pointerdown',
+        'keydown'
+      ]) {
+        window.addEventListener(type, stop, {
+          capture: true,
+          passive: true,
+          signal: control.signal
+        });
+      }
+
+      watch.observe(grid, {
+        childList: true,
+        subtree: true
+      });
+
+      // 게시물 부가 정보 구성 완료 후 관찰 종료
+      void loading.then(stop, stop);
     }
 
     function activate(event) {
@@ -5344,10 +7208,17 @@
       if (nextAccountId !== feedAccountId) {
         ++reactionAccountEpoch;
 
+        // STEP 5-7-2-D 프로필 전용 저장소 계정 전환
+        frtSwitchProfileThumbOwner(nextAccountId);
+
         // STEP 6-7-4 로그아웃 및 계정 변경 시 사진 주소 초기화
         frtCoverCache.clear();
         frtThumbCache.clear();
         avatarCache.clear();
+
+        // STEP 5-7-3-C-3-1
+        // 로그인 계정의 기기 저장 사진 사전 준비
+        frtWarmOwnThumbs(nextAccountId);
 
         // STEP 3R 계정 변경 시 게시물 수정 화면 초기화
         window.frtResetExistingPost?.();

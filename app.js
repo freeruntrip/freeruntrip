@@ -122,7 +122,7 @@ function initializeFreeRunTripMapboxMainMap() {
 
 
 
-  freeRunTripMapboxMainMap.on(
+  freeRunTripMapboxMainMap?.on(
     'error',
     function (event) {
       console.error(
@@ -135,7 +135,18 @@ function initializeFreeRunTripMapboxMainMap() {
   return freeRunTripMapboxMainMap;
 }
 
-initializeFreeRunTripMapboxMainMap();
+// STEP 5-6-4-B 메인 지도 초기화 실패 시 앱 실행 유지
+try {
+  initializeFreeRunTripMapboxMainMap();
+
+} catch (error) {
+  freeRunTripMapboxMainMap = null;
+
+  console.warn(
+    '메인 지도 초기화 실패. 지도 없이 앱을 시작합니다.',
+    error
+  );
+}
 
 // STEP A-22-6-8-12
 // 홈피드 최초 로딩 우선 처리
@@ -6835,6 +6846,12 @@ recordsFilterTabs.forEach(function (tab) {
     }
   );
 });
+// STEP 5-5 프로필 사진 준비 작업 중복 방지
+let frtProfileFlight = null;
+
+// STEP 5-7-3-D-4-1 마지막 프로필 조회 상태
+let frtLastOwnRequest = null;
+
 function renderRecordProfileFeed(fromSync = false) {
   // STEP 6-8-2-6 보류 중인 프로필 갱신 정리
   frtProfileWait?.disconnect();
@@ -6888,28 +6905,127 @@ function renderRecordProfileFeed(fromSync = false) {
     return;
   }
 
-  // STEP 6-8-2-7 자동 갱신 시 기존 사진 유지
-  const keepGrid =
-    fromSync === true &&
+  // STEP 8-5-2-1 내 기록프로필피드 중복 렌더링 방지
+  // 서버 게시물과 기기 저장 사진을 합친 후 한 번만 표시
+  if (
     frtRecordsState.ready &&
-    !!frtRecordsState.owner &&
+    frtRecordsState.owner &&
     frtRecordsState.owner !== 'guest' &&
-    typeof window.frtCompleteOwnGrid === 'function' &&
-    !!profileRecentRuns.querySelector(
-      'img.recent-run-photo'
+    typeof window.frtCompleteOwnGrid === 'function'
+  ) {
+    // STEP 5-5 동일한 사진을 준비 중이면 자동 갱신만 생략
+    const owner = frtRecordsState.owner;
+    const epoch = frtRecordsState.epoch;
+
+    // 현재 게시물의 구성 및 수정 상태 확인
+    const key = JSON.stringify(
+      publishedRecords.map(p => [
+        p.id,
+        p.publishedContentPhotoId,
+        p.publishedAt,
+        p.publishedCaption
+      ])
     );
 
-  // STEP 6-5-13-3 내 프로필 서버 게시물 연결
-  window.frtCompleteOwnGrid?.(
-    profileRecentRuns,
-    frtRecordsState.owner,
-    frtRecordsState.epoch,
-    publishedRecords,
-    keepGrid
-  );
+        // STEP 5-7-3-D-4-1
+    // 같은 프로필의 자동 갱신을 한 번으로 통합
+    const screen = profileRecentRuns.closest(
+      '#profileFeedScreen'
+    );
 
-  // 기존 사진이 있으면 서버 조회 완료까지 유지
-  if (keepGrid) return;
+    const ownVisible =
+      screen &&
+      !screen.classList.contains('hidden') &&
+      !screen.classList.contains(
+        'frt-viewing-public-profile'
+      );
+
+    // 내 프로필 화면이 닫혀 있으면 자동 조회 생략
+    if (fromSync === true && !ownVisible) {
+      return;
+    }
+
+    const last = frtLastOwnRequest;
+    const now = performance.now();
+
+    // 동일한 계정과 게시물 구성 확인
+    if (
+      fromSync === true &&
+      last?.grid === profileRecentRuns &&
+      last.owner === owner &&
+      last.epoch === epoch &&
+      last.key === key
+    ) {
+      // 최근 3초 이내 자동 갱신 통합
+      const remaining = 3000 - (now - last.at);
+
+      if (remaining > 0) {
+        frtProfileSyncTimer = setTimeout(() => {
+          frtProfileSyncTimer = null;
+
+          frtRefreshProfileAfterSync(
+            owner,
+            epoch
+          );
+        }, Math.ceil(remaining));
+
+        return;
+      }
+    }
+    // 동일 계정, 동일 게시물의 준비 작업이 진행 중이면
+    // 운동 기록 동기화로 인한 중복 갱신 생략
+    if (
+      fromSync === true &&
+      frtProfileFlight?.grid === profileRecentRuns &&
+      frtProfileFlight.owner === owner &&
+      frtProfileFlight.epoch === epoch &&
+      frtProfileFlight.key === key
+    ) {
+      return;
+    }
+
+    // 현재 진행 중인 프로필 준비 작업 등록
+    const flight = {
+      grid: profileRecentRuns,
+      owner,
+      epoch,
+      key
+    };
+
+    frtProfileFlight = flight;
+
+    // STEP 5-7-3-D-4-1
+    // 실제 내 프로필 화면의 조회 상태 기록
+    Promise.resolve().then(() => {
+      if (
+        frtProfileFlight === flight &&
+        screen &&
+        !screen.classList.contains('hidden') &&
+        !screen.classList.contains(
+          'frt-viewing-public-profile'
+        )
+      ) {
+        frtLastOwnRequest = {
+          ...flight,
+          at: now
+        };
+      }
+    });
+
+    void window.frtCompleteOwnGrid(
+      profileRecentRuns,
+      owner,
+      epoch,
+      publishedRecords
+    ).finally(() => {
+      // 새로운 작업이 시작됐다면 이전 작업이 지우지 않도록 보호
+      if (frtProfileFlight === flight) {
+        frtProfileFlight = null;
+      }
+    });
+
+    return;
+  }
 
   if (publishedRecords.length === 0) {
     profileRecentRuns.innerHTML = `
@@ -7536,7 +7652,7 @@ map.on('dragstart', function () {
   updateRunningFollowState();
 });
 
-freeRunTripMapboxMainMap.on(
+freeRunTripMapboxMainMap?.on(
   'dragstart',
   function () {
     if (
@@ -25266,8 +25382,9 @@ map.on(
   - drag/pan: Follow ON 유지
   - Follow OFF는 사용자가 버튼을 직접 눌렀을 때만 전환
 */
+// STEP 5-6-4-B 지도 초기화 실패 시 터치 영역 보호
 const runTripMapboxCanvasContainer =
-  freeRunTripMapboxMainMap.getCanvasContainer();
+  freeRunTripMapboxMainMap?.getCanvasContainer();
 
 if (runTripMapboxCanvasContainer) {
   runTripMapboxCanvasContainer.addEventListener(
@@ -25366,7 +25483,7 @@ if (runTripMapboxCanvasContainer) {
   );
 }
 
-freeRunTripMapboxMainMap.on(
+freeRunTripMapboxMainMap?.on(
   'zoomend',
   function () {
         refreshMapboxRunTripRoundedDisplay();
@@ -25390,7 +25507,7 @@ freeRunTripMapboxMainMap.on(
   }
 );
 
-freeRunTripMapboxMainMap.on(
+freeRunTripMapboxMainMap?.on(
   'dragstart',
   function () {
     /*
@@ -25451,7 +25568,7 @@ const appNavButtons = document.querySelectorAll(
 
 let currentAppPage = 'home';
 if (freeRunTripMapboxMainMap) {
-  freeRunTripMapboxMainMap.on(
+  freeRunTripMapboxMainMap?.on(
     'click',
     function (event) {
 
@@ -25575,9 +25692,79 @@ function openAppPage(pageName) {
 
   hideRunTripMapPlaceSheet();
 
+  // STEP 5-7-3-F-3 첫 프로필 격자가 준비될 때까지 홈 유지
+  const grid = document.getElementById(
+    'profileRecentRuns'
+  );
+
+  const waitForGrid =
+    pageName === 'profile' &&
+    currentAppPage === 'home' &&
+    !homeScreen.classList.contains('hidden') &&
+    grid &&
+    !grid.firstElementChild &&
+    frtRecordsState.ready &&
+    frtRecordsState.owner &&
+    frtRecordsState.owner !== 'guest';
+
   hideAllMainAppScreens();
 
   currentAppPage = pageName;
+
+  if (waitForGrid) {
+    const previousDisplay =
+      profileFeedScreen.style.display;
+
+    const epoch = frtRecordsState.epoch;
+
+    homeScreen.inert = true;
+    homeScreen.classList.remove('hidden');
+
+    profileFeedScreen.style.display = 'none';
+
+    const finish = () => {
+      watch.disconnect();
+      clearTimeout(timer);
+
+      homeScreen.inert = false;
+
+      if (currentAppPage !== 'home') {
+        homeScreen.classList.add('hidden');
+      }
+
+      profileFeedScreen.style.display =
+        previousDisplay;
+    };
+
+    const watch = new MutationObserver(() => {
+      if (
+        grid.firstElementChild ||
+        currentAppPage !== 'profile' ||
+        epoch !== frtRecordsState.epoch ||
+        profileFeedScreen.classList.contains(
+          'hidden'
+        ) ||
+        profileFeedScreen.classList.contains(
+          'frt-viewing-public-profile'
+        )
+      ) {
+        finish();
+      }
+    });
+
+    watch.observe(grid, {
+      childList: true
+    });
+
+    watch.observe(profileFeedScreen, {
+      attributes: true,
+      attributeFilter: ['class']
+    });
+
+    // 사진이 준비되면 즉시 전환
+    // 최대 대기 시간 500ms
+    const timer = setTimeout(finish, 500);
+  }
 
   updateBottomNavigationActiveState(
     pageName
@@ -25660,7 +25847,7 @@ function openAppPage(pageName) {
     return;
   }
 
-  if (pageName === 'profile') {
+    if (pageName === 'profile') {
     renderRecordProfileFeed();
 
     profileFeedScreen.classList.remove(
@@ -29384,7 +29571,8 @@ frtContentUI.save?.addEventListener(
   frtSaveContentImage
 );
 /* 프로필 피드의 편집 이미지 불러오기 */
-function frtLoadPublishedContentImages(container) {
+// STEP 8-5-2-2 프로필 사진 화면 표시 전 준비 지원
+function frtLoadPublishedContentImages(container, preparing = null) {
   const owner = frtRecordsState.owner;
   const epoch = frtRecordsState.epoch;
 
@@ -29396,7 +29584,7 @@ function frtLoadPublishedContentImages(container) {
       async function loadImage() {
         const isCurrent = function () {
           return (
-            image.isConnected &&
+            (preparing ? preparing() : image.isConnected) &&
             frtRecordsState.owner === owner &&
             frtRecordsState.epoch === epoch
           );
@@ -29431,6 +29619,11 @@ function frtLoadPublishedContentImages(container) {
           console.error('게시 이미지 조회 실패:', error);
 
           if (isCurrent()) {
+            // STEP 8-5-2-2 사진 준비 실패 시 대기 종료
+            if (preparing) {
+              image.dispatchEvent(new Event('error'));
+            }
+
             image.alt =
               '게시 이미지를 불러오지 못했어요. 잠시 후 다시 확인해 주세요.';
           }

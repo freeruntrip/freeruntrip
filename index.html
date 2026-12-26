@@ -1429,6 +1429,125 @@
         performance.now() - started > 5000
       ) return null;
 
+            // STEP G-3-10-6 홈피드 첫 사진 2개 미리 읽기
+            // STEP G-3-10-7 첫 작성자 파일 목록 조기 확인
+      const requested = new Set();
+
+      // STEP G-3-10-7-3
+      // 작성자별 사진 정보 요청 관리
+      const avatarLists = new Map();
+
+      function startList(owner) {
+        if (
+          !owner ||
+          requested.has(owner) ||
+          avatarLists.has(owner)
+        ) return;
+
+        const task = Promise.resolve()
+          .then(() =>
+            client.storage
+              .from('frt-profile-images')
+              .list(owner, {
+                search: 'avatar',
+                limit: 10
+              })
+          )
+          .catch(() => null);
+
+        avatarLists.set(owner, task);
+      }
+
+      const takeList = (owner, viewer) => {
+        if ((viewer || owner) !== id) return null;
+
+        requested.add(owner);
+
+        const task = avatarLists.get(owner);
+
+        avatarLists.delete(owner);
+
+        return task || null;
+      };
+
+      window.frtTakeHomeAvatarList = takeList;
+      // STEP G-3-10-7-3
+      // 로그인 계정 사진 정보 조기 준비
+      startList(id);
+
+      setTimeout(() => {
+        if (window.frtTakeHomeAvatarList === takeList) {
+          delete window.frtTakeHomeAvatarList;
+        }
+      }, 5000);
+            const pending = new Map();
+
+      async function readPhoto(slot) {
+        try {
+          const cache = await caches.open(
+            'frt-home-first-v1'
+          );
+
+          const hit = await cache.match(slot);
+
+          if (!hit) return null;
+
+          const key = hit.headers.get('x-frt-key');
+
+          const until = Number(
+            hit.headers.get('x-frt-until')
+          );
+
+          if (!(until > Date.now())) return null;
+
+          if (
+            JSON.parse(decodeURIComponent(key))[0] !== id
+          ) return null;
+
+          const file = await hit.blob();
+
+          return file.size
+            ? { key, until, file }
+            : null;
+
+        } catch {
+          return null;
+        }
+      }
+
+      // 게시물 대표 사진과 작성자 사진 동시 준비
+      for (const slot of [
+        '/__frt_home_first__',
+        '/__frt_home_avatar__'
+      ]) {
+        pending.set(slot, readPhoto(slot));
+      }
+
+      // 동일한 사진인지 확인 후 한 번만 전달
+      const takePhoto = async (slot, key) => {
+        const task = pending.get(slot);
+
+        pending.delete(slot);
+
+        const item = await task;
+
+        if (
+          item?.key !== key ||
+          !(item.until > Date.now())
+        ) return null;
+
+        return item.file;
+      };
+
+      window.frtTakeHomePhoto = takePhoto;
+
+      // 사용하지 않은 임시 연결 정리
+      setTimeout(() => {
+        if (window.frtTakeHomePhoto === takePhoto) {
+          delete window.frtTakeHomePhoto;
+        }
+      }, 5000);
+
       const result = await client
         .from('frt_social_posts')
         .select('id,user_id,image_path,extra_image_paths,feed_source_paths,caption,created_at')
@@ -1437,9 +1556,59 @@
         .order('id')
         .limit(60);
 
-      return result.error
-        ? null
-        : { id, result };
+      // STEP G-3-9-2
+      // 최초 게시물 목록 조회 직후 첫 사진 주소 준비
+      if (result.error) return null;
+
+      const post = result.data?.[0];
+            // STEP G-3-10-7
+      // 첫 게시물 작성자 사진 정보 조기 조회
+      // STEP G-3-10-7-3
+      // 첫 게시물 작성자 중복 조회 방지
+      if (
+        window.frtTakeHomeAvatarList === takeList &&
+        window.frtTakeInitialFeed === takeInitialFeed
+      ) {
+        startList(post?.user_id);
+      }
+
+      if (
+        post?.image_path &&
+        window.frtTakeInitialFeed === takeInitialFeed
+      ) {
+        const path =
+          Array.isArray(post.feed_source_paths) &&
+          post.feed_source_paths.includes(post.image_path)
+            ? post.image_path + '.feed.webp'
+            : post.image_path;
+
+        const request = Promise.resolve()
+          .then(() =>
+            client.storage
+              .from('frt-social-images')
+              .createSignedUrl(path, 3600)
+          )
+          .catch(error => ({
+            data: null,
+            error
+          }));
+
+        return {
+          id,
+          result: {
+            ...result,
+            frtFirstCover: {
+              viewer: id,
+              postId: post.id,
+              path,
+              until: Date.now() + 50 * 60 * 1000,
+              request
+            }
+          }
+        };
+      }
+
+      return { id, result };
 
     })
     .catch(() => null);
@@ -1448,15 +1617,27 @@
   // 진행 중인 최초 조회의 중복 요청 방지
   let expiresAt = Infinity;
 
+  // STEP G-3-9-4 최초 목록과 첫 사진 주소 요청 연결
+  let claimed = false;
+
   const takeInitialFeed = async (id, scope) => {
-    delete window.frtTakeInitialFeed;
+    if (claimed) return null;
 
     if (
       scope !== 'recommended' ||
       performance.now() >= expiresAt
-    ) return null;
+    ) {
+      delete window.frtTakeInitialFeed;
+      return null;
+    }
 
-    const hit = await early;
+    claimed = true;
+
+  const hit = await early;
+
+    if (window.frtTakeInitialFeed === takeInitialFeed) {
+      delete window.frtTakeInitialFeed;
+    }
 
     if (!hit || hit.id !== id) return null;
 
