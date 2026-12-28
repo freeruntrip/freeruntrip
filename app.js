@@ -1701,6 +1701,22 @@ function frtScheduleRecordsSync(delay = 400, resume = false) {
     return;
   }
 
+  // STEP 5-7-7-7-6-11-C-1
+  // 화면 복귀 시 최근 정상 동기화 결과 15초 유지
+  if (
+    resume &&
+    !state.failed &&
+    Number.isFinite(state.lastCleanSyncAt)
+  ) {
+    const elapsed =
+      performance.now() - state.lastCleanSyncAt;
+
+    delay = Math.max(
+      delay,
+      15000 - elapsed
+    );
+  }
+
   clearTimeout(state.timer);
 
   const epoch = state.epoch;
@@ -1709,6 +1725,13 @@ function frtScheduleRecordsSync(delay = 400, resume = false) {
     if (epoch !== state.epoch) return;
 
     state.timer = null;
+
+    // STEP 5-7-7-7-6-11-C-2
+    // 화면 복귀 요청만 백그라운드 조회 방지
+    if (
+      resume &&
+      document.visibilityState !== 'visible'
+    ) return;
 
     void frtSyncAccountRecords();
   }, delay);
@@ -1860,6 +1883,38 @@ async function frtSyncAccountRecords() {
       이 기기에서 변경한 기록부터 전송한다.
       성공한 항목만 동기화 대기 목록에서 제거한다.
     */
+    // STEP 5-7-7-7-6-3
+    // 이번 동기화에서 업로드에 성공한 기록의 서버 수정 시각
+    const uploadedVersions = new Map();
+
+    // STEP 5-7-7-7-6-4-F-4-A
+    // 이번 동기화에서 충돌한 기록 관리
+    const conflicts = new Set();
+
+    // STEP 5-7-7-7-6-4-F-4-B
+    // 서버 저장 완료 여부 확인
+    const confirmed = new Map();
+
+    // 속성 순서가 달라도 동일한 편집 설정인지 비교
+    const settingsKey = value => JSON.stringify(
+      value,
+      (_, item) => {
+        if (
+          !item ||
+          typeof item !== 'object' ||
+          Array.isArray(item)
+        ) {
+          return item;
+        }
+
+        return Object.fromEntries(
+          Object.keys(item)
+            .sort()
+            .map(key => [key, item[key]])
+        );
+      }
+    );
+
     for (
       const [id, change] of
       Object.entries(snapshot.pending)
@@ -1875,6 +1930,106 @@ async function frtSyncAccountRecords() {
           .delete()
           .eq('user_id', owner)
           .eq('record_id', id);
+      } else if ('photoSettingsBase' in change) {
+        // STEP 5-7-7-7-6-4-F-3
+        syncStep = '편집 설정 부분 저장';
+
+        const record = snapshot.records.find(
+          item => String(item.id) === id
+        );
+
+        const settings = record?.publishedPhotoSettings;
+        const base = change.photoSettingsBase;
+
+        // 전송할 편집 설정 및 서버 버전 확인
+        if (
+          change.action !== 'upsert' ||
+          !change.token ||
+          settings?.version !== 1 ||
+          typeof base !== 'string' ||
+          !Number.isFinite(Date.parse(base))
+        ) {
+          throw new Error(
+            '편집 설정 전송 정보가 올바르지 않아요.'
+          );
+        }
+
+        // 기존 촬영 사진을 제외하고 편집 설정만 전송
+        response = await client.rpc(
+          'frt_update_photo_settings_v1',
+          {
+            p_record_id: id,
+            p_expected_updated_at: base,
+            p_settings: settings
+          }
+        );
+
+        // 전송 도중 계정 변경 확인
+        if (!isCurrentAccount() || !state.ready) return;
+
+        // 서버 버전 충돌 시 해당 기록만 보류
+        if (
+          response.error?.message ===
+          'FRT_RECORD_VERSION_CONFLICT'
+        ) {
+          conflicts.add(id);
+
+          // 서버에 이미 저장된 편집 설정 확인
+          try {
+            const { data, error } = await client
+              .from('frt_activity_records')
+              .select(
+                'record_id,updated_at,settings:data->publishedPhotoSettings'
+              )
+              .eq('user_id', owner)
+              .eq('record_id', id)
+              .maybeSingle();
+
+            if (!isCurrentAccount() || !state.ready) {
+              return;
+            }
+
+            // 서버와 기기의 편집 설정이 동일한 경우
+            if (
+              !error &&
+              data?.record_id === id &&
+              data.updated_at &&
+              data.updated_at !== base &&
+              settingsKey(data.settings) ===
+                settingsKey(settings)
+            ) {
+              confirmed.set(id, data.updated_at);
+            }
+
+          } catch {
+            // 조회 실패 시 기존 전송 대기 상태 유지
+            if (!isCurrentAccount() || !state.ready) {
+              return;
+            }
+          }
+
+          continue;
+        }
+
+        if (response.error) throw response.error;
+
+        // 서버 저장 결과 확인
+        const rows = response.data;
+        const stamp = rows?.[0]?.updated_at;
+
+        if (
+          !Array.isArray(rows) ||
+          rows.length !== 1 ||
+          rows[0]?.record_id !== id ||
+          typeof stamp !== 'string' ||
+          !Number.isFinite(Date.parse(stamp)) ||
+          stamp === base
+        ) {
+          throw new Error(
+            '편집 설정 저장 결과를 확인하지 못했어요.'
+          );
+        }
+
       } else {
         syncStep = '전송할 기록 확인';
         const record =
@@ -1934,7 +2089,10 @@ async function frtSyncAccountRecords() {
               onConflict:
                 'user_id,record_id'
             }
-          );
+          )
+          // STEP 5-7-7-7-6-3
+          // 사진 본문을 제외하고 저장 결과만 반환
+          .select('record_id,updated_at');
       }
 
       if (response.error) {
@@ -1947,11 +2105,53 @@ async function frtSyncAccountRecords() {
 
       // STEP 6-5-31-7 전송 완료 기록 처리
       await updateCache(cache => {
+
+        // STEP 5-7-7-7-6-4-F-3 연속 수정 보호
+        const pending = cache.pending[id];
+
+        if (change.photoSettingsBase && pending) {
+          const stamp = response.data[0].updated_at;
+
+          // 현재 편집 설정 저장 완료
+          if (pending.token === change.token) {
+            const versions = new Map(
+              cache.frtVersionsV1 || []
+            );
+
+            versions.set(id, stamp);
+            cache.frtVersionsV1 = [...versions];
+
+          } else if (
+            pending.action === 'upsert' &&
+            pending.photoSettingsBase ===
+              change.photoSettingsBase
+          ) {
+            // 전송 도중 다시 편집한 설정의 서버 버전 갱신
+            pending.photoSettingsBase = stamp;
+          }
+        }
         if (
           cache.pending[id]?.token ===
           change.token
         ) {
           delete cache.pending[id];
+
+          // STEP 5-7-7-7-6-3
+          // 서버가 확인한 업로드 결과만 보관
+          const rows = response.data;
+
+          if (
+            change.action !== 'delete' &&
+            Array.isArray(rows) &&
+            rows.length === 1 &&
+            String(rows[0]?.record_id) === id &&
+            rows[0]?.updated_at
+          ) {
+            uploadedVersions.set(
+              id,
+              rows[0].updated_at
+            );
+          }
         }
       });
 
@@ -2026,15 +2226,42 @@ async function frtSyncAccountRecords() {
     }
     if (!active()) return;
 
+    // STEP 5-7-7-7-6-3
+    // 방금 업로드한 기록의 불필요한 재다운로드 방지
     const merged = new Map();
     const needed = [];
+
     for (const [id, stamp] of server) {
+
+      // 실제 충돌은 보류하고 저장 확인된 기록만 복구
+      if (
+        conflicts.has(id) &&
+        (!stamp || confirmed.get(id) !== stamp)
+      ) {
+        continue;
+      }
+
       const record = previous.get(id);
-      if (record && stamp && versions.get(id) === stamp &&
-          !snapshot.pending[id] &&
-          photoIdsFor(record).every(key => photoKeys.has(key))) {
+
+      // 이번에 업로드한 기록은 서버가 반환한 수정 시각 사용
+      // 기존 기록은 마지막 동기화 시각 사용
+      const localStamp = snapshot.pending[id]
+        ? uploadedVersions.get(id)
+        : versions.get(id);
+
+      if (
+        record &&
+        stamp &&
+        localStamp === stamp &&
+        photoIdsFor(record).every(
+          key => photoKeys.has(key)
+        )
+      ) {
+        // 서버와 동일하고 사진도 모두 있으면 기기 기록 재사용
         merged.set(id, record);
+
       } else {
+        // 다른 기기에서 변경했거나 사진이 없으면 다운로드
         needed.push(id);
       }
     }
@@ -2079,7 +2306,30 @@ async function frtSyncAccountRecords() {
     syncStep = '변경된 사진 저장';
     for (const [id, entries] of photos) {
       if (!active()) return;
-      if (!latest.pending[id]) await frtStoreRemotePhotos(entries, owner);
+      if (conflicts.has(id)) {
+
+        // 복구 도중 새로운 편집이 발생한 경우 보호
+        if (
+          latest.pending[id]?.token !==
+            snapshot.pending[id].token ||
+          settingsKey(
+            merged.get(id)?.publishedPhotoSettings
+          ) !==
+          settingsKey(
+            previous.get(id)?.publishedPhotoSettings
+          )
+        ) {
+          continue;
+        }
+
+        // 서버 기록 및 사진 복구
+        await frtStoreRemotePhotos(entries, owner);
+
+        conflicts.delete(id);
+
+      } else if (!latest.pending[id]) {
+        await frtStoreRemotePhotos(entries, owner);
+      }
     }
 
     syncStep = '기록 병합';
@@ -2087,6 +2337,23 @@ async function frtSyncAccountRecords() {
     let hasPending;
     await updateCache(cache => {
       if (cache.frtSyncGeneration !== generation) return;
+
+      // 다른 탭에서 충돌 상태가 변경된 경우 재확인
+      for (const id of conflicts) {
+        if (!cache.pending[id]) return;
+      }
+
+      // 서버 저장 및 복구가 확인된 기록만 대기 해제
+      for (const [id, stamp] of confirmed) {
+        if (
+          !conflicts.has(id) &&
+          server.get(id) === stamp &&
+          cache.pending[id]?.token ===
+            snapshot.pending[id].token
+        ) {
+          delete cache.pending[id];
+        }
+      }
       const local = new Map(cache.records.map(r => [String(r.id), r]));
       for (const [id, change] of Object.entries(cache.pending)) {
         server.delete(id);
@@ -2102,7 +2369,10 @@ async function frtSyncAccountRecords() {
       cache.records = mergedRecords;
       cache.frtVersionsV1 = [...server];
       cache.frtSyncGeneration = (generation || 0) + 1;
-      hasPending = Object.keys(cache.pending).length > 0;
+      // 충돌한 기록만 남아 있으면 즉시 재전송하지 않음
+      hasPending = Object.keys(cache.pending).some(
+        id => !conflicts.has(id)
+      );
     });
     if (!active()) return;
     if (!mergedRecords) return retry();
@@ -2111,15 +2381,32 @@ async function frtSyncAccountRecords() {
 
     runRecords = mergedRecords;
 
-    frtSetRecordsStatus(
-      hasPending
-        ? '저장한 기록을 전송하고 있어요.'
-        : ''
-    );
+    if (conflicts.size) {
+      frtSetRecordsStatus(
+        `편집 설정 ${conflicts.size}건의 서버 버전이 달라 기기에 보관했어요.`,
+        true
+      );
+    } else {
+      frtSetRecordsStatus(
+        hasPending
+          ? '저장한 기록을 전송하고 있어요.'
+          : ''
+      );
+    }
 
     // STEP 6-7-6 동기화 완료 후 프로필 갱신 통합
     syncStep = '화면 갱신';
     frtRenderAccountRecords(true);
+
+    // STEP 5-7-7-7-6-11-C-3
+    // 정상 동기화가 완료된 시각만 저장
+    if (
+      isCurrentAccount() &&
+      !hasPending &&
+      !conflicts.size
+    ) {
+      state.lastCleanSyncAt = performance.now();
+    }
 
     if (hasPending) {
       frtScheduleRecordsSync();
@@ -2424,6 +2711,11 @@ async function frtSwitchRecordAccountOnce(
 
   clearTimeout(state.timer);
 
+  // STEP 5-7-7-7-6-11-C-4
+  // 계정 변경 시 예약 및 최근 동기화 시각 초기화
+  state.timer = null;
+  state.lastCleanSyncAt = null;
+
   state.epoch++;
   state.owner = owner;
   state.flight = null;
@@ -2518,6 +2810,72 @@ function frtWriteRecordsSnapshot(serialized) {
   );
 }
 
+// STEP 5-7-7-7-6-4-F-1
+// 편집 설정만 변경된 운동 기록 확인
+function frtPhotoSettingsBase(cache, id, before, after) {
+
+  // 신규 기록 및 전체 저장 대기 기록 제외
+  const pending = cache.pending[id];
+
+  if (!before || !after || (pending && (
+    pending.action !== 'upsert' || !pending.photoSettingsBase
+  ))) {
+    return null;
+  }
+
+  // 동일한 운동 기록인지 확인
+  if (
+    String(before.id) !== id ||
+    String(after.id) !== id
+  ) {
+    return null;
+  }
+
+  // 편집 설정과 나머지 운동 기록 분리
+  const {
+    publishedPhotoSettings: oldSettings,
+    ...oldRest
+  } = before;
+
+  const {
+    publishedPhotoSettings: next,
+    ...newRest
+  } = after;
+
+  // 편집 설정 형식 확인
+  if (
+    next?.version !== 1 ||
+    Array.isArray(next)
+  ) {
+    return null;
+  }
+
+  // 실제 편집 설정 변경 여부 확인
+  if (
+    JSON.stringify(oldSettings) ===
+    JSON.stringify(next)
+  ) {
+    return null;
+  }
+
+  // 사진 및 나머지 운동 기록의 변경 여부 확인
+  if (
+    JSON.stringify(oldRest) !==
+    JSON.stringify(newRest)
+  ) {
+    return null;
+  }
+
+  // 연속 편집 시 기존 서버 수정 시각 유지
+  const stamp = pending
+    ? pending.photoSettingsBase
+    : new Map(cache.frtVersionsV1 || []).get(id);
+
+  return typeof stamp === 'string' &&
+    Number.isFinite(Date.parse(stamp))
+    ? stamp
+    : null;
+}
 // STEP 6-5-31-6-1 운동 기록 변경사항 공통 처리
 function frtApplyRecordChanges(cache, records) {
   const previous = new Map(
@@ -2541,9 +2899,19 @@ function frtApplyRecordChanges(cache, records) {
       JSON.stringify(record) !==
       JSON.stringify(previous.get(id))
     ) {
+      // STEP 5-7-7-7-6-4-F-2
+      // 편집 설정만 변경된 기록 구분
+      const base = frtPhotoSettingsBase(
+        cache,
+        id,
+        previous.get(id),
+        record
+      );
+
       cache.pending[id] = {
         action: 'upsert',
-        token: crypto.randomUUID()
+        token: crypto.randomUUID(),
+        ...(base ? { photoSettingsBase: base } : {})
       };
     }
   }
@@ -28333,7 +28701,8 @@ function frtCloseContentEditor() {
 
 async function frtSelectContentPhoto(
   source,
-  selectedButton = null
+  selectedButton = null,
+  background = null
 ) {
   if (
     frtPostEdit &&
@@ -28406,6 +28775,10 @@ async function frtSelectContentPhoto(
     );
 
     frtContentState.image = image;
+
+    // STEP 5-7-7-2 선택한 배경 사진 정보 기록
+    frtContentState.background = background;
+
     frtContentState.statsDrag = null;
 
     frtDrawContentPreview();
@@ -28493,8 +28866,44 @@ async function frtOpenContentEditor() {
 }
 
 // STEP 4 신규 게시와 게시물 수정 공통 공유하기 화면
+// STEP 5-7-7-1 현재 사진의 편집 설정 복사
+function frtCapturePhotoSettings() {
+  const s = frtContentState;
+
+  if (!s.image) return null;
+
+  return {
+    version: 1,
+
+    // STEP 5-7-7-2 배경 사진 식별 정보
+    background: s.background
+      ? { ...s.background }
+      : null,
+
+    // 운동 기록 위치 및 크기
+    statsLayout: { ...s.statsLayout },
+
+    // 로고 위치 및 크기
+    logoLayout: { ...s.logoLayout },
+
+    // 경로 위치 및 크기
+    routeLayout: { ...s.routeLayout },
+
+    // 페이스 무드 표시 방식
+    statsMoodOnly: !!s.statsMoodOnly,
+
+    // 로고 글자 색상
+    logoTextWhite: !!s.logoTextWhite,
+
+    // 경로 숨기기 여부
+    routeHidden
+  };
+}
 async function frtPreparePhotoEditor(record, session) {
   frtContentState.image = null;
+
+  // STEP 5-7-7-4 이전 배경 사진 정보 초기화
+  frtContentState.background = null;
 
   frtContentState.statsLayout = {
     x: 0.5,
@@ -28589,8 +28998,25 @@ async function frtPreparePhotoEditor(record, session) {
 
       button.appendChild(image);
 
+      // STEP 5-7-7-2 기존 기록 사진의 고유 ID 확인
+      const match = photos.find(photo =>
+        photo.dataUrl === source &&
+        photo.id != null
+      );
+
+      // 기존 방식으로 저장된 사진도 지원
+      const background = match
+        ? { kind: 'photo', id: match.id }
+        : source === record.photo
+          ? { kind: 'legacy' }
+          : null;
+
       button.addEventListener('click', function () {
-        void frtSelectContentPhoto(source, button);
+        void frtSelectContentPhoto(
+          source,
+          button,
+          background
+        );
       });
 
       frtContentUI.photos.appendChild(button);
@@ -28603,6 +29029,92 @@ async function frtPreparePhotoEditor(record, session) {
     }
 
     frtContentUI.status.textContent = '';
+
+    // STEP 5-7-7-4 기록 사진 재편집에서만 복원
+    const target = frtPostEdit?.target;
+
+    if (!target || !frtEditActive(frtPostEdit)) {
+      return;
+    }
+
+    // 현재 수정 중인 설정 또는 기존 게시 설정
+    const saved = target.file
+      ? target.photoSettings
+      : record.publishedPhotoSettings;
+
+    // 편집 설정이 없는 기존 게시물은 기존 방식 유지
+    if (saved?.version !== 1) return;
+
+    const s = frtContentState;
+
+    // 운동 기록, 로고, 경로 위치 및 크기 복원
+    for (const key of [
+      'statsLayout',
+      'logoLayout',
+      'routeLayout'
+    ]) {
+      const layout = saved[key];
+
+      if (!layout) continue;
+
+      const { x, y, scale } = layout;
+
+      // 잘못된 위치 및 확대 비율 적용 방지
+      if (
+        Number.isFinite(x) &&
+        x >= 0 &&
+        x <= 1 &&
+        Number.isFinite(y) &&
+        y >= 0 &&
+        y <= 1 &&
+        Number.isFinite(scale) &&
+        scale >= 0.3 &&
+        scale <= 2
+      ) {
+        s[key] = { x, y, scale };
+      }
+    }
+
+    // 페이스 무드 표시 방식 복원
+    s.statsMoodOnly = saved.statsMoodOnly === true;
+
+    // 로고 글자 색상 복원
+    s.logoTextWhite = saved.logoTextWhite === true;
+
+    // 경로 숨김 상태 복원
+    routeHidden = saved.routeHidden === true;
+
+    if (routeHidden) {
+      routeBtn.hidden = false;
+      routeBtn.textContent = '경로 다시 표시';
+    }
+
+    // 저장된 배경 사진 찾기
+    const bg = saved.background;
+
+    let source = null;
+
+    if (bg?.kind === 'photo' && bg.id != null) {
+      source = photos.find(
+        photo => photo.id === bg.id
+      )?.dataUrl;
+
+    } else if (bg?.kind === 'legacy') {
+      source = record.photo;
+    }
+
+    // 배경 사진이 없으면 직접 선택할 수 있도록 유지
+    const index = sources.indexOf(source);
+
+    if (index < 0) return;
+
+    // 기존 사진 선택 함수를 이용해 자동 복원
+    await frtSelectContentPhoto(
+      source,
+      frtContentUI.photos.children[index],
+      { ...bg }
+    );
+
   } catch (error) {
     console.error('기록 사진 조회 실패:', error);
 
@@ -30369,6 +30881,10 @@ async function frtClearPublishedRecord(owner, epoch, recordId, stamp) {
 
     delete item.publishedContentPhotoId;
     delete item.publishedCaption;
+
+    // STEP 5-7-7-3 게시물 편집 설정 정리
+    delete item.publishedPhotoSettings;
+
     delete item.publishedAt;
 
     return records;
@@ -30394,7 +30910,8 @@ async function frtSavePublishedRecord(
   epoch,
   recordId,
   photoId,
-  caption
+  caption,
+  photoSettings = null
 ) {
   const result = await frtSaveRecordChange(
     owner,
@@ -30412,6 +30929,14 @@ async function frtSavePublishedRecord(
 
       item.publishedContentPhotoId = photoId;
       item.publishedCaption = caption;
+
+      // STEP 5-7-7-3 게시물 편집 설정 저장
+      if (photoSettings) {
+        item.publishedPhotoSettings = photoSettings;
+      } else {
+        delete item.publishedPhotoSettings;
+      }
+
       item.publishedAt = Date.now();
 
       return records;
@@ -30613,6 +31138,10 @@ function frtBuildPostDraft(visibility) {
     owner,
     recordId: String(record.id),
     visibility,
+
+    // STEP 5-7-7-3 현재 편집 설정 수집
+    photoSettings: frtCapturePhotoSettings(),
+
     caption: document.getElementById('frtContentCaption')
       .value.trim().slice(0, 2200),
     photos
@@ -30816,12 +31345,14 @@ async function frtSelectVisibility(visibility) {
     state.lastPublishedDraft = draft;
 
     // STEP 6-5-31-6-9 다중 사진 게시 기록 연결
+    // STEP 5-7-7-3 편집 설정 함께 저장
     const result = await frtSavePublishedRecord(
       draft.owner,
       state.epoch,
       recordId,
       entries[0].id,
-      draft.caption
+      draft.caption,
+      draft.photoSettings
     );
 
     linked = true;
@@ -31420,29 +31951,36 @@ function frtRenderExisting(edit) {
 
     item.className = 'frt-post-photo-item';
 
+    // STEP 5-7-6-7-4-B 경량 사진 및 고화질 원본 관리
     let thumb = thumbs.get(photo);
+
+    // 경량 사진이 대표 사진으로 이동하면 원본 준비
+    if (i === 0 && thumb?.preview) {
+      thumb = null;
+    }
 
     // 이미 불러온 사진은 재사용
     if (!thumb) {
       const img = new Image();
 
+      img.draggable = false;
+
       thumb = {
         img,
         ready: false,
-        failed: false
+        failed: false,
+        preview: i > 0 && !!photo.loadOriginal
       };
 
       thumbs.set(photo, thumb);
 
-      img.draggable = false;
+      // 계정 변경 및 이전 사진 요청 결과 혼입 방지
+      const current = () =>
+        frtEditActive(edit) &&
+        thumbs.get(photo) === thumb;
 
       const finish = ok => {
-        if (
-          !frtEditActive(edit) ||
-          !thumbs.has(photo)
-        ) {
-          return;
-        }
+        if (!current()) return;
 
         thumb.ready = ok;
         thumb.failed = !ok;
@@ -31454,10 +31992,39 @@ function frtRenderExisting(edit) {
         frtEditStatus(edit);
       };
 
-      img.onload = () => finish(true);
-      img.onerror = () => finish(false);
+      // 고화질 원본 불러오기
+      const full = async () => {
+        if (!current()) return;
 
-      img.src = photo.url;
+        thumb.preview = false;
+
+        // 원본까지 실패하면 반복 요청 방지
+        img.onerror = () => finish(false);
+
+        try {
+          const url = await photo.loadOriginal();
+
+          if (current()) {
+            img.src = url;
+          }
+        } catch {
+          finish(false);
+        }
+      };
+
+      img.onload = () => finish(true);
+
+      // 경량 사진 실패 시 원본 자동 복구
+      img.onerror = thumb.preview
+        ? full
+        : () => finish(false);
+
+      // 대표 사진은 고화질 원본 사용
+      if (i === 0 && photo.loadOriginal) {
+        void full();
+      } else {
+        img.src = photo.url;
+      }
     }
 
     thumb.img.alt = '게시물 사진 ' + (i + 1);
@@ -31628,6 +32195,92 @@ async function frtSaveExisting(visibility) {
       () => frtEditActive(edit)
     );
 
+    // STEP 5-7-7-5 게시물 수정 성공 후 편집 설정 갱신
+    if (!frtEditActive(edit)) return;
+
+    // 실제로 재편집한 기록 사진 확인
+    const revised = draft.photos.find(
+      photo => photo.kind === 'record' && photo.file
+    );
+
+    if (revised) {
+      try {
+        const next = revised.photoSettings;
+        const record = frtContentState.record;
+
+        const matches = row =>
+          String(row?.id) === String(draft.recordId);
+
+        // 운동 기록 및 편집 설정 유효성 확인
+        if (!matches(record) || next?.version !== 1) {
+          throw new Error(
+            '기록 또는 편집 설정 확인 실패'
+          );
+        }
+
+        const previous = JSON.stringify(
+          record.publishedPhotoSettings
+        );
+
+        // 설정이 변경된 경우에만 저장
+        if (previous !== JSON.stringify(next)) {
+          const result = await frtSaveRecordChange(
+            draft.owner,
+            frtContentState.epoch,
+            records => {
+              const item = records.find(matches);
+
+              // 삭제되었거나 변경된 기록 덮어쓰기 방지
+              if (
+                !item ||
+                frtPostStamp(item) !== frtPostStamp(record) ||
+                JSON.stringify(
+                  item.publishedPhotoSettings
+                ) !== previous
+              ) {
+                throw new Error(
+                  '운동 기록의 게시 정보가 변경됐어요.'
+                );
+              }
+
+              // 최신 편집 설정만 갱신
+              item.publishedPhotoSettings = next;
+
+              return records;
+            }
+          );
+
+          if (!result.success) {
+            throw result.error;
+          }
+
+          // 계정 변경 및 수정 화면 종료 확인
+          if (!result.current || !frtEditActive(edit)) {
+            return;
+          }
+
+          // 최신 운동 기록 반영
+          runRecords = result.records;
+
+          if (
+            selectedDetailRecord &&
+            matches(selectedDetailRecord)
+          ) {
+            selectedDetailRecord =
+              runRecords.find(matches);
+          }
+        }
+
+      } catch (error) {
+        // 게시물 수정 성공과 편집 설정 저장 실패 구분
+        if (frtEditActive(edit)) {
+          window.alert(
+            '게시물은 수정됐지만 편집 설정을 기기에 저장하지 못했어요.'
+          );
+        }
+      }
+    }
+
   } catch (error) {
     console.error(
       '게시물 수정 저장 오류',
@@ -31754,10 +32407,14 @@ function frtPhotoEditActions(edit, list) {
     return;
   }
 
-  // STEP 4-B 기록 데이터가 합성된 사진 자동 확인
+  // STEP 5-7-4-4 기존 PNG와 신규 WebP 합성 사진 인식
   const targets = edit.photos.filter(photo =>
     photo.kind === 'record' ||
-    (!photo.file && /\.png$/i.test(photo.path || ''))
+    (
+      !photo.file &&
+      /\.(png|webp)$/i.test(photo.path || '') &&
+      !/\.feed\.webp$/i.test(photo.path || '')
+    )
   );
 
   // 기록 사진을 구분할 수 없는 경우
@@ -31972,6 +32629,10 @@ async function frtApplyPhoto(edit) {
     // STEP 4-B 재편집한 기록 사진 식별
     const photo = {
       kind: 'record',
+
+      // STEP 5-7-7-4 수정 중인 최신 편집 설정 유지
+      photoSettings: frtCapturePhotoSettings(),
+
       file,
       url
     };

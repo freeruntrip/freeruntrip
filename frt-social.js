@@ -1919,7 +1919,7 @@
   function message(error) { console.error('FreeRunTrip social:', error); return '처리하지 못했어요. 잠시 후 다시 시도해 주세요.'; }
 
     // STEP A-22-6-2 홈피드용 고화질 WebP 생성
-  async function frtCreateFeedWebP(blob) {
+    async function frtCreateFeedWebP(blob, fullSize = false) {
     const canvas = document.createElement('canvas');
     const url = URL.createObjectURL(blob);
 
@@ -1929,8 +1929,12 @@
 
       await img.decode();
 
-      // 최대 가로 1080px, 작은 사진은 확대하지 않음
-      const w = Math.min(1080, img.naturalWidth);
+      // STEP 5-7-4-2 고화질 WebP 변환
+      //게시용 합성 사진은 원본 해상도 유지
+      // 홈피드용 사진은 기존 최대 가로 1080px 유지
+     const w = fullSize
+      ? img.naturalWidth
+      : Math.min(1080, img.naturalWidth);
 
       if (!w || !img.naturalHeight) return null;
 
@@ -1990,11 +1994,52 @@
     }
   }
 
+    // STEP 5-7-4-3 게시용 합성 사진 고화질 WebP 변환
+  async function frtPostBlob(blob) {
+    // 일반 JPEG 사진은 기존 형식 유지
+    if (blob.type !== 'image/png') return blob;
+
+    // 원본 해상도와 WebP 품질 95% 적용
+    // 변환 실패 또는 용량 증가 시 기존 PNG 유지
+    return (await frtCreateFeedWebP(blob, true)) || blob;
+  }
   // STEP 6-4-1 사진을 선택 순서대로 업로드
+  // STEP 5-7-7-7-6-5-D
+  // 최근 수정한 대표 사진 한 장만 주소 캐시에 보관
+  function frtKeepEditedCover(owner, path, url) {
+    for (const [key, entry] of frtCoverCache) {
+      if (entry.localEdit) {
+        frtCoverCache.delete(key);
+      }
+    }
+
+    frtCoverCache.set(
+      JSON.stringify([owner, path]),
+      {
+        localEdit: true,
+        until: Date.now() + 50 * 60 * 1000,
+
+        request: Promise.resolve({
+          data: {
+            signedUrl: url
+          },
+          error: null
+        })
+      }
+    );
+
+    if (frtCoverCache.size > 100) {
+      frtCoverCache.delete(
+        frtCoverCache.keys().next().value
+      );
+    }
+  }
+
   async function frtUploadPostPhotos(
     entries,
     owner,
-    feedSources = null
+    feedSources = null,
+    editedCover = null
   ) {
     if (!Array.isArray(entries) || entries.length < 1 || entries.length > 7) {
       throw new Error('사진은 1~7장까지 게시할 수 있어요.');
@@ -2026,23 +2071,42 @@
           );
         }
 
-        const ext = mimeType === 'image/png' ? 'png' : 'jpg';
+        // STEP 5-7-4-3 게시용 합성 사진 최적화
+        const file = await frtPostBlob(blob);
+
+        const ext = file.type === 'image/webp'
+          ? 'webp'
+          : mimeType === 'image/png' ? 'png' : 'jpg';
+
         const path = owner + '/' + crypto.randomUUID() + '.' + ext;
 
-        checked(await bucket.upload(path, blob, {
-          contentType: mimeType,
+        checked(await bucket.upload(path, file, {
+          contentType: file.type,
           upsert: false
         }));
 
         paths.push(path);
         uploadedFiles.push(path);
 
-        // STEP A-22-6-3-2 홈피드용 WebP 별도 저장
+        // STEP 5-7-7-7-6-5-D
+        // 업로드한 대표 WebP 파일 재사용
+        if (
+          editedCover &&
+          paths.length === 1 &&
+          file.type === 'image/webp' &&
+          file.size <= 2 * 1024 * 1024
+        ) {
+          editedCover.path = path;
+          editedCover.file = file;
+        }
+
+                // STEP A-22-6-3-2 홈피드용 WebP 별도 저장
         if (feedSources) {
           try {
             const feed = await frtCreateFeedWebP(blob);
 
-            if (feed) {
+            // STEP 5-7-6-7-7 게시용 원본보다 30% 이상 작을 때만 별도 저장
+            if (feed && feed.size * 10 <= file.size * 7) {
               const feedPath = path + '.feed.webp';
 
               checked(
@@ -2092,7 +2156,8 @@
     draft,
     originals,
     isCurrent,
-    feedSources
+    feedSources,
+    editedCover
   ) {
     const { photos, owner } = draft;
 
@@ -2158,7 +2223,8 @@
     const uploaded = await frtUploadPostPhotos(
       entries,
       owner,
-      feedSources
+      feedSources,
+      editedCover
     );
 
     check();
@@ -2217,7 +2283,12 @@
         .eq('user_id', owner)
         .eq('source_record_id', recordId)
         .eq('updated_at', updatedAt)
-        .select('id,updated_at')
+        // STEP 5-7-7-7-1 수정 직후 상세 화면 갱신용 데이터
+        .select(
+          'id,user_id,source_record_id,image_path,' +
+          'extra_image_paths,feed_source_paths,' +
+          'caption,visibility,updated_at'
+        )
         .maybeSingle()
     );
 
@@ -2259,11 +2330,23 @@
       ...(row.feed_source_paths || [])
     ];
 
+    // STEP 5-7-7-7-6-5-D
+    // 재편집한 대표 기록 사진 확인
+    const epoch = reactionAccountEpoch;
+
+    const first = draft.photos?.[0];
+
+    const editedCover =
+      first?.kind === 'record' && first.file
+        ? {}
+        : null;
+
     const paths = await frtEditPhotoPaths(
       draft,
       originals,
       isCurrent,
-      feedSources
+      feedSources,
+      editedCover
     );
 
     const saved = await frtUpdateExistingPost(
@@ -2272,7 +2355,63 @@
       feedSources
     );
 
+    // 서버 저장이 성공한 대표 사진만 재사용
+    if (
+      editedCover?.file &&
+      editedCover.path === saved.image_path &&
+      saved.user_id === owner &&
+      saved.id === postId &&
+      epoch === reactionAccountEpoch &&
+      isCurrent()
+    ) {
+      try {
+        const url = await new Promise(
+          (resolve, reject) => {
+            const reader = new FileReader();
+
+            reader.onload = () =>
+              resolve(reader.result);
+
+            reader.onerror = reader.onabort = () =>
+              reject(reader.error);
+
+            reader.readAsDataURL(
+              editedCover.file
+            );
+          }
+        );
+
+        // 사진 준비 중 계정 변경 여부 재확인
+        if (
+          epoch === reactionAccountEpoch &&
+          isCurrent() &&
+          owner === frtProfileThumbOwner &&
+          url?.startsWith('data:image/webp;base64,')
+        ) {
+          frtKeepEditedCover(
+            owner,
+            saved.image_path,
+            url
+          );
+        }
+
+      } catch {
+        // 임시 보관 실패 시 기존 다운로드 방식 유지
+        // 게시물 저장 및 화면 갱신은 정상 진행
+      }
+    }
+
     if (isCurrent()) {
+      // STEP 5-7-7-7-2 수정한 상세 게시물 즉시 갱신
+      try {
+        await draft.applySavedPost?.(saved, isCurrent);
+      } catch (error) {
+        console.warn('수정 후 상세 화면 갱신 실패', error);
+      }
+
+      // 사진 준비 중 계정 및 화면 변경 확인
+      if (!isCurrent()) return saved;
+
       void refresh().catch(error => {
         console.warn('수정 후 홈피드 갱신 실패', error);
       });
@@ -2342,8 +2481,19 @@
     if (current.id !== owner) throw new Error('계정이 변경되었습니다. 다시 게시해 주세요.');
     const blob = await (await fetch(dataUrl)).blob();
     if (blob.size > 15728640) throw new Error('게시 이미지가 15MB를 초과합니다.');
-    const path = `${current.id}/${crypto.randomUUID()}.png`;
-    checked(await bucket.upload(path, blob, { contentType: 'image/png', upsert: false }));
+    // STEP 5-7-4-3 단일 합성 사진 고화질 WebP 적용
+    const file = await frtPostBlob(blob);
+
+    const ext = file.type === 'image/webp'
+      ? 'webp'
+      : 'png';
+
+    const path = `${current.id}/${crypto.randomUUID()}.${ext}`;
+
+    checked(await bucket.upload(path, file, {
+      contentType: file.type,
+      upsert: false
+    }));
     // Do not delete an upload on an ambiguous network failure: the DB write may have committed.
     const confirmed = await user();
     if (confirmed.id !== current.id) throw new Error('계정이 변경되었습니다. 다시 게시해 주세요.');
@@ -2357,8 +2507,34 @@
   let reactionAccountEpoch = 0;
 
   // 같은 게시물을 표시하는 화면들의 반응 갱신
+  // STEP 5-7-7-7-6-9-B-1
+  // 좋아요·댓글 변경 후 동일 게시물 조회 공유
   async function syncPostReactions(postId) {
     const jobs = [];
+    let pending;
+
+    function getSummary() {
+      return pending ??= (async () => {
+        try {
+          const rows = checked(await client.rpc(
+            'frt_social_reaction_summary_v1',
+            { p_post_ids: [postId] }
+          ));
+
+          return rows.find(
+            row => row.post_id === postId
+          );
+
+        } catch (error) {
+          console.warn(
+            '반응 갱신 실패',
+            error?.code
+          );
+
+          return null;
+        }
+      })();
+    }
 
     for (const view of postReactionViews) {
       if (!view.valid()) {
@@ -2367,7 +2543,7 @@
         view.node.isConnected &&
         String(view.postId) === String(postId)
       ) {
-        jobs.push(view.refresh());
+        jobs.push(view.refresh(getSummary));
       }
     }
 
@@ -2379,7 +2555,8 @@
     post,
     current,
     token,
-    container
+    container,
+    initialSummary = null
   ) {
         const iconsOnly =
       container.classList.contains('frt-profile-reactions');
@@ -2591,8 +2768,65 @@
       }
     }
 
-    async function refreshReactions() {
+    // STEP 5-7-7-7-6-9-B-2
+    // 좋아요·댓글 변경 후 일괄 조회 결과 반영
+    async function refreshReactions(getSummary) {
       try {
+        if (getSummary) {
+          const seq = ++likesRequest;
+          const countSeq = ++countRequest;
+
+          const row = await getSummary();
+
+          // 화면 변경 및 이전 요청 결과 차단
+          if (
+            !valid() ||
+            seq !== likesRequest ||
+            countSeq !== countRequest
+          ) return;
+
+          if (
+            row &&
+            typeof row.liked_by_me === 'boolean' &&
+            Number.isSafeInteger(row.like_count) &&
+            row.like_count >= 0 &&
+            Number.isSafeInteger(row.comment_count) &&
+            row.comment_count >= 0
+          ) {
+            // 좋아요 상태 및 개수 반영
+            liked = row.liked_by_me;
+
+            paintReaction(
+              like,
+              'like',
+              row.like_count,
+              liked
+            );
+
+            like.setAttribute(
+              'aria-pressed',
+              String(liked)
+            );
+
+            like.disabled = false;
+
+            // 댓글 개수 반영
+            paintReaction(
+              toggle,
+              'comment',
+              row.comment_count
+            );
+
+            // 댓글창이 열려 있을 때만 내용 갱신
+            if (!area.hidden) {
+              await comments(post, panel, valid);
+            }
+
+            return;
+          }
+        }
+
+        // 기존 최초 조회 및 RPC 실패 시 기존 방식 유지
         await Promise.all([
           loadLikes(),
           loadCount(),
@@ -2600,8 +2834,11 @@
             ? Promise.resolve()
             : comments(post, panel, valid)
         ]);
+
       } catch (error) {
-        if (valid()) status.textContent = message(error);
+        if (valid()) {
+          status.textContent = message(error);
+        }
       }
     }
 
@@ -2635,6 +2872,60 @@
       refresh: refreshReactions
     });
 
+    // STEP 5-7-7-7-6-6-B-4
+    // 프로필 최초 진입 시 일괄 조회 결과 사용
+    if (initialSummary) {
+      const rows = await initialSummary;
+
+      // 화면 변경 또는 새로운 갱신 요청 확인
+      if (
+        !valid() ||
+        likesRequest ||
+        countRequest
+      ) {
+        return wrap;
+      }
+
+      const row = rows?.get(post.id);
+
+      if (
+        row &&
+        typeof row.liked_by_me === 'boolean' &&
+        Number.isSafeInteger(row.like_count) &&
+        row.like_count >= 0 &&
+        Number.isSafeInteger(row.comment_count) &&
+        row.comment_count >= 0
+      ) {
+        // 현재 로그인 사용자의 좋아요 상태
+        liked = row.liked_by_me;
+
+        // 좋아요 개수 및 선택 상태 반영
+        paintReaction(
+          like,
+          'like',
+          row.like_count,
+          liked
+        );
+
+        like.setAttribute(
+          'aria-pressed',
+          String(liked)
+        );
+
+        like.disabled = false;
+
+        // 댓글 개수 반영
+        paintReaction(
+          toggle,
+          'comment',
+          row.comment_count
+        );
+
+        return wrap;
+      }
+    }
+
+    // 홈피드 또는 일괄 조회 실패 시 기존 방식 유지
     await refreshReactions();
 
     return wrap;
@@ -2658,7 +2949,9 @@
       for (const row of rows.slice().reverse()) {
         const item = el('p');
         item.append(
-          accountIdentity(authors, row.user_id),
+          // STEP 5-7-7-7-6-7-B
+          // 댓글 작성자 소형 프로필 사진 우선 사용
+          accountIdentity(authors, row.user_id, true),
           document.createTextNode(' ' + row.body)
         );
         panel.append(item);
@@ -3402,6 +3695,26 @@
       !list || !more
     ) return;
 
+    // STEP 5-7-7-7-6-10-D-1
+    // 팔로워 목록 우측 상단 닫기 버튼
+    const closeBtn = document.createElement('button');
+
+    closeBtn.type = 'button';
+    closeBtn.id = 'frtFollowersClose';
+
+    closeBtn.setAttribute(
+      'aria-label',
+      '팔로워 목록 닫기'
+    );
+
+    closeBtn.textContent = '×';
+
+    closeBtn.addEventListener('click', () => {
+      dialog.close();
+    });
+
+    dialog.prepend(closeBtn);
+
     let accountId = null;
     let accountVersion = 0;
     let countVersion = 0;
@@ -3430,10 +3743,28 @@
       count.textContent = id ? '—' : '0';
     }
 
-    async function refreshCount() {
+    // STEP 5-7-7-7-6-10-B-1
+    // 팔로워 수 30초 재사용 및 중복 조회 방지
+    let loadedVersion = -1;
+    let loadedAt = 0;
+    let loadingVersion = -1;
+
+    async function refreshCount(force = false) {
       const id = accountId;
+      const ownerVersion = accountVersion;
+
+      // 로그인 전 또는 동일 계정 조회 진행 중
+      if (!id || loadingVersion === ownerVersion) return;
+
+      // 최근 30초 이내 조회 성공 결과 유지
+      if (
+        !force &&
+        loadedVersion === ownerVersion &&
+        performance.now() - loadedAt < 30000
+      ) return;
+
+      loadingVersion = ownerVersion;
       const version = ++countVersion;
-      if (!id) return;
 
       try {
         const value = checked(
@@ -3442,14 +3773,31 @@
           })
         );
 
+        // 이전 계정의 응답 적용 방지
         if (version !== countVersion || id !== accountId) return;
+
         count.textContent = String(value ?? 0);
         followersBtn.title = '팔로워 목록 보기';
+
+        // 정상 조회 완료 시각 저장
+        loadedVersion = ownerVersion;
+        loadedAt = performance.now();
+
       } catch (error) {
         if (version !== countVersion || id !== accountId) return;
+
+        // 실패한 조회 결과는 재사용하지 않음
+        loadedVersion = -1;
+
         count.textContent = '—';
         followersBtn.title = '팔로워 수를 불러오지 못했어요.';
         console.error('팔로워 수 조회 실패:', error);
+
+      } finally {
+        // 동일 계정의 조회 진행 상태 해제
+        if (loadingVersion === ownerVersion) {
+          loadingVersion = -1;
+        }
       }
     }
 
@@ -3521,7 +3869,9 @@
 
           const item = el('li');
           item.append(
-            accountIdentity(authors, row.user_id)
+            // STEP 5-7-7-7-6-7-D
+            // 팔로워·팔로잉 소형 프로필 사진 우선 사용
+            accountIdentity(authors, row.user_id, true)
           );
 
           if (state.kind === 'following') {
@@ -3624,7 +3974,10 @@
       if (!dialog.open) dialog.showModal();
 
       void loadPage(state);
-      void refreshCount();
+
+      // STEP 5-7-7-7-6-10-B-2
+      // 팔로워 목록을 직접 열면 최신 숫자 확인
+      void refreshCount(kind === 'followers');
     }
 
     followersBtn.addEventListener('click', () => {
@@ -5889,7 +6242,39 @@
     }
   `;
 
+  // STEP PF-A 가로 사진 전체 표시 및 흰색 여백
+  menuStyle.textContent += `
+    #profileRecentRuns:not(.frt-profile-expanded)
+    > .recent-run-card > img.recent-run-photo[data-frt-landscape] {
+      object-fit: contain !important;
+      object-position: center !important;
+      background: #fff !important;
+    }
+  `;
+
   document.head.append(menuStyle);
+
+  // 동일 사진에 반복 이벤트 등록 방지
+  const frtFitImages = new WeakSet();
+
+  // 가로 사진 자동 구분
+  function frtFitLandscape(img) {
+    if (frtFitImages.has(img)) return;
+
+    frtFitImages.add(img);
+
+    const update = () => {
+      img.toggleAttribute(
+        'data-frt-landscape',
+        img.naturalWidth > img.naturalHeight
+      );
+    };
+
+    img.addEventListener('load', update);
+
+    // 이미 캐시에 준비된 사진도 즉시 적용
+    if (img.complete) update();
+  }
 
   let postSheet = null;
 
@@ -5951,7 +6336,8 @@
     card,
     post,
     owner,
-    currentView
+    currentView,
+    updatePhotos
   ) {
     const allowed = () =>
       currentView() &&
@@ -6174,7 +6560,7 @@
             await client
               .from('frt_social_posts')
               .select(
-                'id,user_id,source_record_id,image_path,extra_image_paths,caption,visibility,updated_at'
+                'id,user_id,source_record_id,image_path,extra_image_paths,feed_source_paths,caption,visibility,updated_at'
               )
               .eq('id', post.id)
               .eq('user_id', owner)
@@ -6210,23 +6596,39 @@
             );
           }
 
-          // STEP 2-4 기존 사진의 임시 열람 주소 생성
-          const urls = await Promise.all(
-            paths.map(async path => {
-              const data = checked(
-                await bucket.createSignedUrl(
-                  path,
-                  3600
-                )
-              );
+          // STEP 5-7-6-7-4 수정 화면 사진 선택
+          const editPhotos = await Promise.all(
+            paths.map(async (path, i) => {
+              const previewPath =
+                frtFeedCandidates(row, path)[0];
 
-              if (!data?.signedUrl) {
-                throw new Error(
-                  '사진 주소 확인 실패'
-                );
+              // 기존 50분 사진 주소 캐시 재사용
+              const original = async () =>
+                checked(
+                  await frtCoverUrl(owner, path)
+                ).signedUrl;
+
+              // 두 번째 사진부터 경량 WebP 우선 사용
+              if (i > 0 && previewPath !== path) {
+                const result =
+                  await frtCoverUrl(owner, previewPath);
+
+                if (result.data?.signedUrl) {
+                  return {
+                    path,
+                    previewPath,
+                    url: result.data.signedUrl,
+                    loadOriginal: original
+                  };
+                }
               }
 
-              return data.signedUrl;
+              // 대표 사진 또는 경량 파일이 없는 사진
+              return {
+                path,
+                previewPath,
+                url: await original()
+              };
             })
           );
 
@@ -6254,10 +6656,45 @@
             caption: row.caption ?? '',
             visibility: row.visibility,
 
-            photos: paths.map((path, i) => ({
-              path,
-              url: urls[i]
-            }))
+            // STEP 5-7-6-7-4 경량 사진 및 원본 연결
+            photos: editPhotos,
+
+            // STEP 5-7-7-7-3 게시글 및 사진 즉시 갱신
+            async applySavedPost(saved, isCurrent) {
+              if (
+                !allowed() ||
+                saved?.id !== post.id ||
+                saved.user_id !== owner ||
+                String(saved.source_record_id) !== recordId
+              ) return;
+
+              const host = card.querySelector(
+                ':scope > .frt-profile-reactions'
+              );
+              if (!host) return;
+
+              const old = card.querySelector(
+                ':scope > .frt-published-caption'
+              );
+
+              if (saved.caption) {
+                const next = el(
+                  'p', saved.caption, 'frt-published-caption'
+                );
+
+                if (old) old.replaceWith(next);
+                else host.before(next);
+              } else {
+                old?.remove();
+              }
+
+              // 수정한 게시물 사진만 갱신
+              await updatePhotos(
+                saved,
+                isCurrent,
+                this.photos[0]
+              );
+            }
           };
 
                     // STEP 3R 기존 게시글 작성 화면에 연결
@@ -6427,6 +6864,51 @@
         return;
       }
 
+      // STEP 5-7-7-7-6-6-B-4
+      // 조회할 게시물 ID 중복 제거
+      const ids = [
+        ...new Set(
+          Array.from(
+            links.values(),
+            post => post.id
+          ).filter(Boolean)
+        )
+      ];
+
+      // 게시물 전체의 좋아요 및 댓글 정보를
+      // 한 번의 RPC 요청으로 조회
+      const initialSummary = ids.length
+        ? (async () => {
+            try {
+              const rows = checked(
+                await client.rpc(
+                  'frt_social_reaction_summary_v1',
+                  {
+                    p_post_ids: ids
+                  }
+                )
+              );
+
+              // 게시물 ID별 조회 결과 연결
+              return new Map(
+                rows.map(row => [
+                  row.post_id,
+                  row
+                ])
+              );
+
+            } catch (error) {
+              console.warn(
+                '반응 일괄 조회 실패',
+                error?.code
+              );
+
+              // 일괄 조회 실패 시 기존 방식 사용
+              return null;
+            }
+          })()
+        : null;
+
       await Promise.all(
         Array.from(hosts, async ([image, host]) => {
           const currentView = () =>
@@ -6485,20 +6967,115 @@
             viewerId: current.id
           });
 
-          // STEP 1-2 본인 게시물 관리 버튼 연결
+          // STEP 5-7-7-7-3 수정한 게시물 사진 즉시 갱신
           mountPostMenu(
             grid,
             host.parentElement,
             post,
             current.id,
-            currentView
+            currentView,
+
+            async (saved, isCurrent, first) => {
+              const before = frtPostPaths(post);
+              const after = frtPostPaths(saved);
+
+              // 연속 수정 및 삭제 시 최신 수정 시간 사용
+              post.updated_at = saved.updated_at;
+
+              // 사진 변경이 없으면 기존 화면 유지
+              if (
+                JSON.stringify(before) ===
+                JSON.stringify(after)
+              ) return;
+
+              // 대표 사진이 변경된 경우만 교체
+              if (before[0] !== after[0]) {
+                let src;
+
+                // 재편집한 기록 사진은 기기 파일 활용
+                if (first?.kind === 'record' && first.file) {
+                  src = await new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+
+                    reader.onload = () =>
+                      resolve(reader.result);
+
+                    reader.onerror = reader.onabort = () =>
+                      reject(
+                        new Error('기록 사진 읽기 실패')
+                      );
+
+                    reader.readAsDataURL(first.file);
+                  });
+
+                } else {
+                  // 기존 사진 주소 캐시 재사용
+                  src = checked(
+                    await frtCoverUrl(
+                      current.id,
+                      after[0]
+                    )
+                  ).signedUrl;
+                }
+
+                // 기존 사진을 유지하면서 새 사진 준비
+                const next = new Image();
+
+                next.className = 'recent-run-photo';
+                next.alt = image.alt;
+
+                next.dataset.frtSourceRecord =
+                  image.dataset.frtSourceRecord;
+
+                next.src = src;
+
+                // 사진 준비 완료까지 대기
+                await next.decode();
+
+                // 계정 및 상세 화면 상태 재확인
+                if (!isCurrent() || !currentView()) return;
+
+                // 기존 사진 슬라이드 정리
+                frtGalleryCleanup.get(image)?.();
+
+                // 준비가 완료된 대표 사진으로 교체
+                image.replaceWith(next);
+
+                image = next;
+
+                // 변경된 대표 사진 상태 연결
+                frtThumbStates.set(image, {
+                  epoch: reactionAccountEpoch,
+                  original: src,
+                  expanded: true,
+                  thumb: null
+                });
+
+                // 상세 화면 사진 관찰 기능 다시 연결
+                frtSetGridMode(
+                  grid,
+                  true,
+                  host.parentElement
+                );
+              }
+
+              // 최신 게시물 정보 유지
+              Object.assign(post, saved);
+
+              // 변경된 사진 순서 및 개수 반영
+              frtMountGallery(image, {
+                ...post,
+                viewerId: current.id
+              });
+            }
           );
 
           await appendPostReactions(
             post,
             current,
             currentView,
-            host
+            host,
+            initialSummary
           );
         })
       );
@@ -6878,6 +7455,15 @@
           ':scope > .recent-run-card'
         ).forEach(card => {
           if (!card.querySelector('img')) return;
+
+          // STEP PF-A 내 기록프로필피드 가로 사진 자동 맞춤
+          if (grid.id === 'profileRecentRuns') {
+            const photo = card.querySelector(
+              'img.recent-run-photo'
+            );
+
+            if (photo) frtFitLandscape(photo);
+          }
 
           card.tabIndex = 0;
 
